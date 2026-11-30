@@ -1,6 +1,7 @@
 """validate eis using an R + parallel-RC circuit."""
 
 import numpy as np
+import pytest
 
 from nest.eis import impedance
 
@@ -35,14 +36,15 @@ def test_current_interrupt_impedance():
     voltage = voltage_before - step * (R0 + RP * (1 - np.exp(-TIME / TAU)))
 
     # Verify that current interrupt EIS matches the analytical impedance.
-    z = impedance(
-        TIME,
-        voltage,
-        current,
-        FREQUENCIES,
-        voltage_before=voltage_before,
-        current_before=current_before,
-    )
+    with pytest.warns(DeprecationWarning):
+        z = impedance(
+            TIME,
+            voltage,
+            current,
+            FREQUENCIES,
+            voltage_before=voltage_before,
+            current_before=current_before,
+        )
     np.testing.assert_allclose(z, expected_impedance(), rtol=2e-5, atol=1e-6)
 
 
@@ -55,12 +57,13 @@ def test_voltage_step_impedance():
     current = -step / (R0 + RP) * (1 + RP / R0 * np.exp(-TIME / effective_tau))
 
     # Verify that voltage ramp EIS matches the same analytical impedance.
-    z = impedance(
-        TIME,
-        voltage,
-        current,
-        FREQUENCIES,
-        voltage_before=0,
-        current_before=0,
-    )
+    with pytest.warns(DeprecationWarning):
+        z = impedance(
+            TIME,
+            voltage,
+            current,
+            FREQUENCIES,
+            voltage_before=0,
+            current_before=0,
+        )
     np.testing.assert_allclose(z, expected_impedance(), rtol=2e-5, atol=1e-6)
