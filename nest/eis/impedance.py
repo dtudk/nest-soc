@@ -132,7 +132,7 @@ def _central_jacobian(
     return np.column_stack(columns)
 
 
-def impedance_function(
+def get_impedance(
     frequencies: np.ndarray | list[float],
     model: Model,
     initial_state: np.ndarray | list[float] | None = None,
