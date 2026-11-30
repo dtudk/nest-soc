@@ -4,7 +4,7 @@ from .model import Model
 from .circuit import ExternalCircuit
 from .solver import solve_steady, solve_transient
 from .protocol import voltage_ramp, current_interrupt
-from .impedance import impedance, impedance_function
+from .impedance import impedance, get_impedance
 from .postprocess import plot_impedance, plot_transient, save_results
 
 __all__ = [
@@ -15,7 +15,7 @@ __all__ = [
     "current_interrupt",
     "ExternalCircuit",
     "impedance",
-    "impedance_function",
+    "get_impedance",
     "plot_impedance",
     "plot_transient",
     "save_results",

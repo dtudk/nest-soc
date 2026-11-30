@@ -1,5 +1,6 @@
 """Impedance from voltage and mean-current-density transients."""
 
+import warnings
 from collections.abc import Callable
 
 import numpy as np
@@ -8,7 +9,7 @@ from scipy.sparse.linalg import spsolve
 
 from .model import Model
 
-__all__ = ["impedance", "impedance_function"]
+__all__ = ["impedance", "get_impedance"]
 
 
 def impedance(
@@ -16,6 +17,9 @@ def impedance(
 ):
     r"""Calculate impedance from transient voltage and current responses.
     Fast fourier transform
+
+    .. deprecated::
+        Use get_impedance, which linearises the model directly.
 
     .. math::
         Z(f) = -\frac{F\left\{\frac{dV}{dt}\right\}}{F\left\{\frac{dJ}{dt}\right\}}
@@ -85,6 +89,12 @@ def impedance(
 
     """
 
+    warnings.warn(
+        "impedance is deprecated; use nest.eis.get_impedance, which linearises "
+        "the model directly.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     time = np.asarray(time, dtype=float)
     voltage = np.asarray(voltage, dtype=float)
     current = np.asarray(current_density, dtype=float)
