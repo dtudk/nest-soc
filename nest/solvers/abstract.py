@@ -6,17 +6,19 @@ if TYPE_CHECKING:
     import numpy as np
     from nest import Problem
 
+
 @dataclass
 class NestResult:
     """
     Class to store the results of a NEST simulation.
     """
+
     time: float | np.ndarray
     voltage: float | np.ndarray
     current_density: float | np.ndarray
 
-class Solver(ABC):
 
+class Solver(ABC):
     @abstractmethod
     def solve(self, problem: Problem) -> NestResult:
         """

@@ -19,5 +19,5 @@ __all__ = [
     "boundary",
     "degradation",
     "eis",
-    "Problem"
+    "Problem",
 ]

@@ -118,7 +118,7 @@ def impedance(
 def _central_jacobian(
     func: Callable[[np.ndarray], np.ndarray],
     x: np.ndarray | list[float],
-    rel_step: float
+    rel_step: float,
 ) -> np.ndarray:
     r"""Central-difference Jacobian, one column per entry of x.
 
