@@ -2,6 +2,9 @@
 Module providing classes and functions for creating the differential equation problem.
 """
 
+import functools
+import sys
+import warnings
 from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import newton
@@ -12,6 +15,39 @@ from nest.constants import R
 from nest.layers import Layer, interface_flux
 from nest.boundary import BoundaryData
 from nest.properties import Mixture
+
+
+def _deprecated(replacement: str):
+    """
+    Mark a legacy lumped-solver method as deprecated.
+
+    Parameters
+    ----------
+    replacement : str
+        What to use instead, shown in the warning.
+
+    Returns
+    -------
+    Callable
+        Decorator that issues a DeprecationWarning on each call.
+
+    """
+
+    def decorator(method):
+        @functools.wraps(method)
+        def wrapper(*args, **kwargs):
+            # Warn only for calls from outside this module, not the legacy methods calling each other
+            if sys._getframe(1).f_globals.get("__name__") != __name__:
+                warnings.warn(
+                    f"Cell.{method.__name__} (lumped solver) is deprecated; use {replacement} instead.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+            return method(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 @dataclass(frozen=True)
@@ -35,6 +71,7 @@ class ChannelGeometry:
     height: float
 
 
+# Legacy: the Reaction classes are only used by the lumped solver (Cell.dn_fuel).
 class Reaction(ABC):
     """
     Reaction model for advection flow.
@@ -156,6 +193,7 @@ class WaterGasShift(Reaction):
         K_eq = np.exp(-0.2935 * Z**3 + 0.6351 * Z**2 + 4.1788 * Z + 0.3169)
         return self.rate_T(T) * (x[CO_i] * x[H2O_i] - x[H2_i] * x[CO2_i] / K_eq) * P**2
 
+
 @dataclass
 class CellState:
     """
@@ -235,7 +273,9 @@ class CellState:
         sizes = [int(np.prod(shape)) for shape in shapes]
         psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = (
             part.reshape(shape)
-            for part, shape in zip(np.split(np.asarray(y), np.cumsum(sizes)[:-1]), shapes)
+            for part, shape in zip(
+                np.split(np.asarray(y), np.cumsum(sizes)[:-1]), shapes
+            )
         )
         return CellState(
             fuel_channel_concentrations=c_cf,
@@ -246,6 +286,7 @@ class CellState:
             air_channel_concentrations=c_ca,
             support_pore_concentrations=c_ps,
         )
+
 
 @dataclass
 class Grid:
@@ -269,7 +310,6 @@ class Grid:
 
     def state_len(self, fuel_species: int, air_species: int) -> int:
         return sum(self.state_shapes(fuel_species, air_species))
-
 
 
 class Cell:
@@ -315,7 +355,7 @@ class Cell:
         delta_channel=0.001,
         fuel_channel: ChannelGeometry | None = None,
         air_channel: ChannelGeometry | None = None,
-        fuel_support: Layer | None =None,
+        fuel_support: Layer | None = None,
         energy_balance: bool = False,
     ):
         self.area = area
@@ -363,164 +403,6 @@ class Cell:
             self.electrode_fuel.kinetic.V_nernst_half(T, Ps_fuel)
             + self.electrode_air.kinetic.V_nernst_half(T, Ps_air)
         )
-
-    def V_thermoneutral(self, T: float) -> float:
-        """
-        Thermodynamic voltage (reversible limit) [V].
-
-        Parameters
-        ----------
-        T : float
-            Temperature [K]
-
-        Returns
-        -------
-        float
-            Thermoneutral voltage [V]
-
-        """
-        return -(
-            self.electrode_fuel.kinetic.V_thermoneutral_half(T)
-            + self.electrode_air.kinetic.V_thermoneutral_half(T)
-        )
-
-    @staticmethod
-    def heat_capacity_flow(gas, n: np.ndarray, T: float) -> float:
-        """
-        Heat capacity flow of a gas stream [W/K]
-
-        Parameters
-        ----------
-        gas : Mixture
-            gas species
-        n : numpy.ndarray
-            molar flow rates [mol/s]
-        T : float
-            temperature [K]
-
-        Returns
-        -------
-        float
-            Heat capacity flow [W/K]
-        """
-        species = (
-            gas.species if isinstance(gas.species, (tuple, list)) else (gas.species,)
-        )
-        return sum(n_i * specie.cp(T) for n_i, specie in zip(n, species))
-
-    def Vt_nernst(self, T: float) -> float:
-        """
-        Thermodynamic voltage (reversible limit) [V].
-
-        Parameters
-        ----------
-        T : float
-            Temperature [K]
-
-        Returns
-        -------
-        float
-            Thermodynamic voltage at standard pressure [V]
-
-        """
-        return -(
-            self.electrode_fuel.kinetic.Vt_nernst_half(T)
-            + self.electrode_air.kinetic.Vt_nernst_half(T)
-        )
-
-    def V(
-        self, j: float, T: float, Ps_fuel: np.ndarray, Ps_air: np.ndarray, **kwargs
-    ) -> float:
-        """
-        Cell voltage [V].
-
-        Parameters
-        ----------
-        j : float
-            Current density [A/m^2]
-        T : float
-            Temperature [K]
-        Ps_fuel : numpy.ndarray
-            Partial pressures fuel side [Pa]
-        Ps_air : numpy.ndarray
-            Partial pressures air side [Pa]
-        **kwargs
-            Degradation material variables (``pol_deg``, ``ohm_deg``), each indexed
-            by layer: fuel electrode, air electrode, then electrolyte layers
-
-        Returns
-        -------
-        float
-            Cell voltage [V]
-
-        """
-        Ps_fuel_star = self.electrode_fuel.Ps_star(j, T, Ps_fuel)
-        Ps_air_star = self.electrode_air.Ps_star(j, T, Ps_air)
-
-        V_th = self.V_nernst(T, Ps_fuel_star, Ps_air_star)
-
-        kwargs_fuel = {key: value[0] for key, value in kwargs.items()}
-        V_fuel = self.electrode_fuel.V(j, T, Ps=Ps_fuel_star, **kwargs_fuel)
-
-        kwargs_air = {key: value[1] for key, value in kwargs.items()}
-        V_air = self.electrode_air.V(j, T, Ps=Ps_air_star, **kwargs_air)
-
-        V_el = 0
-        for i, layer in enumerate(self.electrolyte):
-            kwargs_el = {key: value[2 + i] for key, value in kwargs.items()}
-            V_el += layer.V(j, T, **kwargs_el)
-
-        return V_th - V_el - V_fuel - V_air
-
-    def Ps_fuel(self, boundary: BoundaryData, j: float) -> np.ndarray:
-        """
-        Partial pressure for fuel channel [Pa]
-        assuming the central difference.
-
-        Parameters
-        ----------
-        boundary : BoundaryData
-            boundary state variables
-        j : float
-            current density [A/m^2]
-
-        Returns
-        -------
-        numpy.ndarray
-            Partial pressure for fuel channel [Pa]
-
-        """
-        return (
-            boundary.Ps_fuel()
-            + (boundary.n_fuel + self.dn_fuel(j, boundary))
-            / sum(boundary.n_fuel + self.dn_fuel(j, boundary))
-            * boundary.P
-        ) / 2
-
-    def Ps_air(self, boundary: BoundaryData, j: float) -> np.ndarray:
-        """
-        Partial pressure for air channel [Pa]
-        assuming the central difference.
-
-        Parameters
-        ----------
-        boundary : BoundaryData
-            boundary state variables
-        j : float
-            current density [A/m^2]
-
-        Returns
-        -------
-        numpy.ndarray
-            Partial pressure for air channel [Pa]
-
-        """
-        return (
-            boundary.Ps_air()
-            + (boundary.n_air + self.dn_air(j))
-            / sum(boundary.n_air + self.dn_air(j))
-            * boundary.P
-        ) / 2
 
     def build_extraction(self, temperature: float) -> tuple[np.ndarray, float]:
         r"""
@@ -780,6 +662,185 @@ class Cell:
             - width_active / channel_area * electrode_flux
         )
 
+    # ------------------------------------------------------------------------------------
+    # Legacy lumped solver
+    # ------------------------------------------------------------------------------------
+    # Everything below belongs to the original lumped model (one element per electrode,
+    # steady gas pressure drop, area-based kinetics), solved with Cell.solve_for_voltage,
+    # Cell.solve_for_current, and Cell.solve_for_time. It is deprecated in favour of
+    # nest.solvers.steadystate.SteadyStateSolve and is kept until the tutorials and
+    # examples that use it are ported.
+
+    # New solver: No replacement yet: the energy balance is not in the resolved model.
+    def V_thermoneutral(self, T: float) -> float:
+        """
+        Thermodynamic voltage (reversible limit) [V].
+
+        Parameters
+        ----------
+        T : float
+            Temperature [K]
+
+        Returns
+        -------
+        float
+            Thermoneutral voltage [V]
+
+        """
+        return -(
+            self.electrode_fuel.kinetic.V_thermoneutral_half(T)
+            + self.electrode_air.kinetic.V_thermoneutral_half(T)
+        )
+
+    # New solver: No replacement yet: the energy balance is not in the resolved model.
+    @staticmethod
+    def heat_capacity_flow(gas, n: np.ndarray, T: float) -> float:
+        """
+        Heat capacity flow of a gas stream [W/K]
+
+        Parameters
+        ----------
+        gas : Mixture
+            gas species
+        n : numpy.ndarray
+            molar flow rates [mol/s]
+        T : float
+            temperature [K]
+
+        Returns
+        -------
+        float
+            Heat capacity flow [W/K]
+        """
+        species = (
+            gas.species if isinstance(gas.species, (tuple, list)) else (gas.species,)
+        )
+        return sum(n_i * specie.cp(T) for n_i, specie in zip(n, species))
+
+    # New solver: kinetic.V_nernst_half of each electrode, evaluated per volume in Layer.charge_balance.
+    def Vt_nernst(self, T: float) -> float:
+        """
+        Thermodynamic voltage (reversible limit) [V].
+
+        Parameters
+        ----------
+        T : float
+            Temperature [K]
+
+        Returns
+        -------
+        float
+            Thermodynamic voltage at standard pressure [V]
+
+        """
+        return -(
+            self.electrode_fuel.kinetic.Vt_nernst_half(T)
+            + self.electrode_air.kinetic.Vt_nernst_half(T)
+        )
+
+    # New solver: the voltage is an input (or an unknown in current mode): Cell.current_density gives
+    #   the current from the state, Cell.resistance (Layer.asr) the ohmic loss, and
+    #   Layer.charge_balance the activation loss through the electrode thickness.
+    def V(
+        self, j: float, T: float, Ps_fuel: np.ndarray, Ps_air: np.ndarray, **kwargs
+    ) -> float:
+        """
+        Cell voltage [V].
+
+        Parameters
+        ----------
+        j : float
+            Current density [A/m^2]
+        T : float
+            Temperature [K]
+        Ps_fuel : numpy.ndarray
+            Partial pressures fuel side [Pa]
+        Ps_air : numpy.ndarray
+            Partial pressures air side [Pa]
+        **kwargs
+            Degradation material variables (``pol_deg``, ``ohm_deg``), each indexed
+            by layer: fuel electrode, air electrode, then electrolyte layers
+
+        Returns
+        -------
+        float
+            Cell voltage [V]
+
+        """
+        Ps_fuel_star = self.electrode_fuel.Ps_star(j, T, Ps_fuel)
+        Ps_air_star = self.electrode_air.Ps_star(j, T, Ps_air)
+
+        V_th = self.V_nernst(T, Ps_fuel_star, Ps_air_star)
+
+        kwargs_fuel = {key: value[0] for key, value in kwargs.items()}
+        V_fuel = self.electrode_fuel.V(j, T, Ps=Ps_fuel_star, **kwargs_fuel)
+
+        kwargs_air = {key: value[1] for key, value in kwargs.items()}
+        V_air = self.electrode_air.V(j, T, Ps=Ps_air_star, **kwargs_air)
+
+        V_el = 0
+        for i, layer in enumerate(self.electrolyte):
+            kwargs_el = {key: value[2 + i] for key, value in kwargs.items()}
+            V_el += layer.V(j, T, **kwargs_el)
+
+        return V_th - V_el - V_fuel - V_air
+
+    # New solver: CellState.fuel_channel_concentrations (partial pressure = c R T), resolved by
+    #   Cell.channel_gas_balance.
+    def Ps_fuel(self, boundary: BoundaryData, j: float) -> np.ndarray:
+        """
+        Partial pressure for fuel channel [Pa]
+        assuming the central difference.
+
+        Parameters
+        ----------
+        boundary : BoundaryData
+            boundary state variables
+        j : float
+            current density [A/m^2]
+
+        Returns
+        -------
+        numpy.ndarray
+            Partial pressure for fuel channel [Pa]
+
+        """
+        return (
+            boundary.Ps_fuel()
+            + (boundary.n_fuel + self.dn_fuel(j, boundary))
+            / sum(boundary.n_fuel + self.dn_fuel(j, boundary))
+            * boundary.P
+        ) / 2
+
+    # New solver: CellState.air_channel_concentrations (partial pressure = c R T), resolved by
+    #   Cell.channel_gas_balance.
+    def Ps_air(self, boundary: BoundaryData, j: float) -> np.ndarray:
+        """
+        Partial pressure for air channel [Pa]
+        assuming the central difference.
+
+        Parameters
+        ----------
+        boundary : BoundaryData
+            boundary state variables
+        j : float
+            current density [A/m^2]
+
+        Returns
+        -------
+        numpy.ndarray
+            Partial pressure for air channel [Pa]
+
+        """
+        return (
+            boundary.Ps_air()
+            + (boundary.n_air + self.dn_air(j))
+            / sum(boundary.n_air + self.dn_air(j))
+            * boundary.P
+        ) / 2
+
+    # New solver: Faradaic source from Layer.charge_balance, transported by Layer.gas_balance and
+    #   Cell.channel_gas_balance. Gas-phase Reactions are not in the resolved model yet.
     def dn_fuel(self, j: float, boundary: BoundaryData) -> np.ndarray:
         """
         Net molar flow per element [mol/s] - fuel side.
@@ -822,6 +883,8 @@ class Cell:
             / self.elements
         )
 
+    # New solver: Faradaic source from Layer.charge_balance, transported by Layer.gas_balance and
+    #   Cell.channel_gas_balance.
     def dn_air(self, j: float) -> np.ndarray:
         """
         Net molar flow per element [mol/s] - air side.
@@ -839,6 +902,8 @@ class Cell:
         """
         return self.electrode_air.kinetic.mol_flux(j) * self.area / self.elements
 
+    # New solver: SteadyStateSolve.solve, which solves all elements at once
+    #   (Cell._voltage_state_derivative = 0).
     def advance_step_area(self, boundary: BoundaryData, **kwargs) -> BoundaryData:
         """
         Solves current density for element area based on boundary conditions.
@@ -909,6 +974,8 @@ class Cell:
             air_pressure=boundary.air_pressure,
         )
 
+    # New solver: SteadyStateSolve().solve(cell, boundary, "voltage").
+    @_deprecated('SteadyStateSolve().solve(cell, boundary, "voltage")')
     def solve_for_voltage(self, boundary: BoundaryData, **kwargs) -> np.ndarray:
         """
         Wrapper to solve finite-element description of cell area
@@ -964,6 +1031,8 @@ class Cell:
 
         return solutions
 
+    # New solver: SteadyStateSolve().solve(cell, boundary, "current").
+    @_deprecated('SteadyStateSolve().solve(cell, boundary, "current")')
     def solve_for_current(self, boundary: BoundaryData, **kwargs) -> np.ndarray:
         """
         Wrapper to solve finite-element description of cell area
@@ -993,6 +1062,7 @@ class Cell:
         boundary.V = newton(lambda V: find_voltage(V, **kwargs), boundary.V, tol=5e-4)
         return self.solve_for_voltage(boundary, **kwargs)
 
+    # New solver: No replacement yet: degradation over time is not in the new solvers.
     def count_pol_deg(self) -> int:
         """
         Returns number of degration models for polarization resistance.
@@ -1010,6 +1080,7 @@ class Cell:
             counter += 1
         return counter
 
+    # New solver: No replacement yet: degradation over time is not in the new solvers.
     def count_ohm_deg(self) -> int:
         """
         Returns number of degradation models for ohmic resistance.
@@ -1026,6 +1097,7 @@ class Cell:
                 counter += 1
         return counter
 
+    # New solver: No replacement yet: degradation over time is not in the new solvers.
     def solve_time_step(
         self, y: np.ndarray, boundary: BoundaryData, mode: str
     ) -> np.ndarray:
@@ -1084,6 +1156,7 @@ class Cell:
 
         return steady_solution
 
+    # New solver: No replacement yet: degradation over time is not in the new solvers.
     def advance_time_step(
         self, t: np.ndarray, y: np.ndarray, boundary: BoundaryData, mode: str
     ) -> np.ndarray:
@@ -1204,6 +1277,8 @@ class Cell:
         # 4. Return it
         return np.concatenate((pol_deg_dt, ohm_deg_dt, power_dt))
 
+    # New solver: No replacement yet: degradation over time is not in the new solvers.
+    @_deprecated("nest.solvers (transient solver not yet available)")
     def solve_for_time(
         self, boundary: BoundaryData, mode: str, t_max: int, events=None
     ):
