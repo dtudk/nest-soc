@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from nest.boundary import BoundaryData
     from nest.cell import Cell, CellState
 
+
 @dataclass
 class NestResult:
     """
@@ -17,8 +18,8 @@ class NestResult:
     current_density: float | np.ndarray
     cell_state: CellState
 
-class Solver(ABC):
 
+class Solver(ABC):
     @abstractmethod
     def solve(self, cell: Cell, boundary: BoundaryData) -> NestResult:
         """

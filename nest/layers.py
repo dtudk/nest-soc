@@ -2,16 +2,12 @@
 Module providing the classes and functions for the material layers in the single repeating unit.
 """
 
-from abc import ABC, abstractmethod
 from typing import overload
 
 import numpy as np
-from scipy.optimize import newton
-from scipy.integrate import solve_ivp
-from scipy.constants import pi
 
-from nest.constants import R, F, P_atm, P_0
-from nest.properties import Specie, Mixture, BasicSpecies
+from nest.constants import R
+from nest.properties import Mixture
 from nest.degradation import NoDegradation
 from nest.kinetics import Kinetic as Kinetic, ButlerVolmer as ButlerVolmer
 from nest.transports import (
@@ -63,6 +59,7 @@ class Conductivity:
 
         """
         return self.sigma0 * T**self.theta * np.exp(-self.E_act / (R * T))
+
 
 class Layer:
     """

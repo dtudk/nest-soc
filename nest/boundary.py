@@ -1,10 +1,9 @@
 """
 Provide data object for solving problems and transfering information for degradation.
 """
+
 import numpy as np
 from enum import Enum
-from dataclasses import dataclass
-from typing import Callable
 
 
 class Mode(Enum):
@@ -19,6 +18,7 @@ class Mode(Enum):
 
     def is_voltage(self) -> bool:
         return self == Mode.VOLTAGE
+
 
 # @dataclass
 class BoundaryData:
@@ -100,28 +100,29 @@ class BoundaryData:
         """
         return np.array([n / sum(self.n_air) * self.P for n in self.n_air])
 
-    def _u_at(self, t: float | np.ndarray) -> float | np.ndarray:
-        """
-        Controlled input u at time t: called, constant, or interpolated.
 
-        Parameters
-        ----------
-        t : float | np.ndarray
-            Time [s]
-
-        Returns
-        -------
-        float | np.ndarray
-            Voltage [V] or mean current density [A/m^2], depending on the mode
-        """
-        if callable(self.u):
-            return self.u(t)
-        if np.ndim(self.u) == 0:  # constant
-            return self.u if np.ndim(t) == 0 else np.full(np.shape(t), self.u, dtype=float)
-        if self.time is None:
-            raise ValueError("u is an array; set time to interpolate it")
-        # Linear interpolation; holds the first/last value outside the time range
-        return np.interp(t, self.time, self.u)
+#     def _u_at(self, t: float | np.ndarray) -> float | np.ndarray:
+#         """
+#         Controlled input u at time t: called, constant, or interpolated.
+#
+#         Parameters
+#         ----------
+#         t : float | np.ndarray
+#             Time [s]
+#
+#         Returns
+#         -------
+#         float | np.ndarray
+#             Voltage [V] or mean current density [A/m^2], depending on the mode
+#         """
+#         if callable(self.u):
+#             return self.u(t)
+#         if np.ndim(self.u) == 0:  # constant
+#             return self.u if np.ndim(t) == 0 else np.full(np.shape(t), self.u, dtype=float)
+#         if self.time is None:
+#             raise ValueError("u is an array; set time to interpolate it")
+#         # Linear interpolation; holds the first/last value outside the time range
+#         return np.interp(t, self.time, self.u)
 
 
 #     @property
