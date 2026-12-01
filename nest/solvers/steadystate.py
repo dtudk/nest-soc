@@ -261,7 +261,10 @@ class SteadyStateSolve(Solver):
         support_scale = (
             0.0
             if support is None or not cell.grid.n_zs
-            else F * support.transport.epsilon * support.delta / support.elements
+            else F
+            * support.porous_transport().epsilon
+            * support.delta
+            / support.elements
         )
         # psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps
         y_scales = (
@@ -276,8 +279,8 @@ class SteadyStateSolve(Solver):
         residual_scales = (
             fuel.capacitance_volumetric * dz_f,
             air.capacitance_volumetric * dz_a,
-            F * fuel.transport.epsilon * dz_f,
-            F * air.transport.epsilon * dz_a,
+            F * fuel.porous_transport().epsilon * dz_f,
+            F * air.porous_transport().epsilon * dz_a,
             channel_scale(cell.fuel_channel),
             channel_scale(cell.air_channel),
             support_scale,

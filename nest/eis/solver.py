@@ -63,8 +63,8 @@ def solve_steady(
     flux_scales = (
         model.cell.electrode_fuel.capacitance_volumetric * model.grid.dz_fuel,
         model.cell.electrode_air.capacitance_volumetric * model.grid.dz_air,
-        F * model.cell.electrode_fuel.transport.epsilon * model.grid.dz_fuel,
-        F * model.cell.electrode_air.transport.epsilon * model.grid.dz_air,
+        F * model.cell.electrode_fuel.porous_transport().epsilon * model.grid.dz_fuel,
+        F * model.cell.electrode_air.porous_transport().epsilon * model.grid.dz_air,
         F * model.fuel_channel.width * model.fuel_channel.height / model.width_active,
         F
         * model.air_channel.width

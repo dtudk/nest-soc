@@ -114,7 +114,7 @@ class Model:
             self.air_channel.length,
         )
         self.support_transport = (
-            fuel.transport if support is None else support.transport
+            fuel.porous_transport() if support is None else support.porous_transport()
         )
         self.width_active = cell.area / self.fuel_channel.length
         self.fuel_pressure = boundary.fuel_pressure

@@ -662,16 +662,6 @@ class Cell:
             - width_active / channel_area * electrode_flux
         )
 
-    # ------------------------------------------------------------------------------------
-    # Legacy lumped solver
-    # ------------------------------------------------------------------------------------
-    # Everything below belongs to the original lumped model (one element per electrode,
-    # steady gas pressure drop, area-based kinetics), solved with Cell.solve_for_voltage,
-    # Cell.solve_for_current, and Cell.solve_for_time. It is deprecated in favour of
-    # nest.solvers.steadystate.SteadyStateSolve and is kept until the tutorials and
-    # examples that use it are ported.
-
-    # New solver: No replacement yet: the energy balance is not in the resolved model.
     def V_thermoneutral(self, T: float) -> float:
         """
         Thermodynamic voltage (reversible limit) [V].
@@ -691,6 +681,142 @@ class Cell:
             self.electrode_fuel.kinetic.V_thermoneutral_half(T)
             + self.electrode_air.kinetic.V_thermoneutral_half(T)
         )
+
+    def count_pol_deg(self) -> int:
+        """
+        Returns number of degration models for polarization resistance.
+
+        Returns
+        -------
+        int
+            Number of electrodes with active polarization degradation
+
+        """
+        counter = 0
+        if self.electrode_fuel.degradation.pol_active:
+            counter += 1
+        if self.electrode_air.degradation.pol_active:
+            counter += 1
+        return counter
+
+    def count_ohm_deg(self) -> int:
+        """
+        Returns number of degradation models for ohmic resistance.
+
+        Returns
+        -------
+        int
+            Number of electrolyte layers with active ohmic degradation
+
+        """
+        counter = 0
+        for layer in self.electrolyte:
+            if layer.degradation.ohm_active:
+                counter += 1
+        return counter
+
+    def degradation_rate(
+        self,
+        state: CellState,
+        boundary: BoundaryData,
+        y: np.ndarray,
+        t: float = 0.0,
+    ) -> np.ndarray:
+        r"""
+        Rates of change of the degradation material variables for a resolved cell state.
+
+        Same rate equations and vector layout as the lumped Cell.advance_time_step
+        (integrated by Cell.solve_for_time), with the layer conditions taken from the
+        resolved state instead of the lumped solution: in each element, the electrode
+        overpotential and the reaction-site gas are those of the node next to the
+        electrolyte, and the electrolyte voltage is its ohmic drop.
+
+        Parameters
+        ----------
+        state : CellState
+            Cell state, e.g. the cell_state of a SteadyStateSolve result.
+        boundary : BoundaryData
+            Voltage, air minus fuel [V] (boundary.V), temperature [K], and pressures [Pa].
+        y : np.ndarray
+            Material variables, as in Cell.advance_time_step: pol_deg for each element
+            (fuel then air electrode, where active), then ohm_deg for each element (each
+            active electrolyte layer), then the integrated power density.
+        t : float, optional
+            Time [h], passed on to the degradation models. Default is 0.
+
+        Returns
+        -------
+        np.ndarray
+            Rates of change of y: pol_deg and ohm_deg rates (units of each degradation
+            model) and power density [W/m^2].
+
+        Notes
+        -----
+        .. math:: \frac{dy}{dt} = f(y, j, \eta, p^*, T)
+
+        """
+        T, P, voltage = float(boundary.T), boundary.P, boundary.V
+        fuel, air = self.electrode_fuel, self.electrode_air
+        n_x = self.elements
+        n_pol, n_ohm = self.count_pol_deg(), self.count_ohm_deg()
+        current = self.current_density(state, voltage, T)
+
+        # Reaction-site gas: pores of the node next to the electrolyte, shaped (n_s, n_x)
+        Ps_fuel_site = R * T * state.fuel_pore_concentrations[:, -1]
+        Ps_air_site = R * T * state.air_pore_concentrations[:, 0]
+        # Activation overpotentials of those nodes, with the sign of Layer.V
+        # (positive in fuel-cell operation)
+        eta_fuel = state.fuel_electrode_potentials[-1] - fuel.kinetic.V_nernst_half(
+            T, Ps_fuel_site
+        )
+        eta_air = -(
+            state.air_electrode_potentials[0]
+            + air.kinetic.V_nernst_half(T, Ps_air_site)
+        )
+
+        pol_deg_dt = np.zeros(n_x * n_pol)
+        ohm_deg_dt = np.zeros(n_x * n_ohm)
+        for e in range(n_x):
+            # Layer conditions passed to the degradation models (V is set per layer)
+            layer_state = BoundaryData(
+                V=0.0,
+                j=current[e],
+                n_fuel=Ps_fuel_site[:, e],
+                n_air=Ps_air_site[:, e],
+                T=T,
+                P=P,
+                fuel_pressure=boundary.fuel_pressure,
+                air_pressure=boundary.air_pressure,
+            )
+            i = 0
+            for electrode, eta in ((fuel, eta_fuel[e]), (air, eta_air[e])):
+                if electrode.degradation.pol_active:
+                    layer_state.V = eta
+                    pol_deg_dt[i + e * n_pol] = electrode.degradation.material_dt(
+                        y[i + e * n_pol], layer_state, t
+                    )
+                    i += 1
+            i = 0
+            for layer in self.electrolyte:
+                if layer.degradation.ohm_active:
+                    m = y[n_pol * n_x + i + e * n_ohm]
+                    layer_state.V = layer.V_ohm(current[e], T, ohm_deg=m)
+                    ohm_deg_dt[i + e * n_ohm] = layer.degradation.material_dt(
+                        m, layer_state, t, eta_fuel=eta_fuel[e]
+                    )
+                    i += 1
+
+        power_dt = [np.mean(current) * voltage]
+        return np.concatenate((pol_deg_dt, ohm_deg_dt, power_dt))
+
+    # ------------------------------------------------------------------------------------
+    # Legacy lumped solver
+    # ------------------------------------------------------------------------------------
+    # Everything below belongs to the original lumped model (one element per electrode,
+    # steady gas pressure drop, area-based kinetics), solved with Cell.solve_for_voltage,
+    # Cell.solve_for_current, and Cell.solve_for_time. It is deprecated in favour of
+    # nest.solvers.steadystate.SteadyStateSolve and is kept until the tutorials and
+    # examples that use it are ported.
 
     # New solver: No replacement yet: the energy balance is not in the resolved model.
     @staticmethod
@@ -1062,42 +1188,8 @@ class Cell:
         boundary.V = newton(lambda V: find_voltage(V, **kwargs), boundary.V, tol=5e-4)
         return self.solve_for_voltage(boundary, **kwargs)
 
-    # New solver: No replacement yet: degradation over time is not in the new solvers.
-    def count_pol_deg(self) -> int:
-        """
-        Returns number of degration models for polarization resistance.
-
-        Returns
-        -------
-        int
-            Number of electrodes with active polarization degradation
-
-        """
-        counter = 0
-        if self.electrode_fuel.degradation.pol_active:
-            counter += 1
-        if self.electrode_air.degradation.pol_active:
-            counter += 1
-        return counter
-
-    # New solver: No replacement yet: degradation over time is not in the new solvers.
-    def count_ohm_deg(self) -> int:
-        """
-        Returns number of degradation models for ohmic resistance.
-
-        Returns
-        -------
-        int
-            Number of electrolyte layers with active ohmic degradation
-
-        """
-        counter = 0
-        for layer in self.electrolyte:
-            if layer.degradation.ohm_active:
-                counter += 1
-        return counter
-
-    # New solver: No replacement yet: degradation over time is not in the new solvers.
+    # New solver: SteadyStateSolve.solve; the material variables y do not yet change the
+    #   resolved model (pol_deg/ohm_deg are not passed to Layer.charge_balance/asr).
     def solve_time_step(
         self, y: np.ndarray, boundary: BoundaryData, mode: str
     ) -> np.ndarray:
@@ -1156,7 +1248,7 @@ class Cell:
 
         return steady_solution
 
-    # New solver: No replacement yet: degradation over time is not in the new solvers.
+    # New solver: Cell.degradation_rate(state, boundary, y, t) with a SteadyStateSolve state.
     def advance_time_step(
         self, t: np.ndarray, y: np.ndarray, boundary: BoundaryData, mode: str
     ) -> np.ndarray:
@@ -1277,7 +1369,8 @@ class Cell:
         # 4. Return it
         return np.concatenate((pol_deg_dt, ohm_deg_dt, power_dt))
 
-    # New solver: No replacement yet: degradation over time is not in the new solvers.
+    # New solver: no time integrator yet; Cell.degradation_rate gives the same rates for a
+    #   resolved state, to integrate with scipy.integrate.solve_ivp.
     @_deprecated("nest.solvers (transient solver not yet available)")
     def solve_for_time(
         self, boundary: BoundaryData, mode: str, t_max: int, events=None

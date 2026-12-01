@@ -5,14 +5,14 @@ import numpy as np
 
 from nest.boundary import BoundaryData
 from nest.cell import Cell, ChannelGeometry
-from nest.layers import ButlerVolmer, Conductivity, Layer, PorousTransport
+from nest.layers import ButlerVolmer, Conductivity, Layer, DustyGas
 from nest.properties import BasicSpecies, Mixture
 from nest.eis import Model
 
 
 @pytest.fixture
 def model():
-    transport = PorousTransport(dp=600e-9, epsilon=0.35, tau=2.0)
+    transport = DustyGas(dp=600e-9, epsilon=0.35, tau=2.0)
     fuel = Layer(
         delta=20e-6,
         transport=transport,

@@ -5,7 +5,7 @@ import numpy as np
 
 from nest.boundary import BoundaryData
 from nest.cell import Cell, ChannelGeometry
-from nest.layers import ButlerVolmer, Conductivity, Layer, PorousTransport
+from nest.layers import ButlerVolmer, Conductivity, Layer, DustyGas
 from nest.properties import BasicSpecies, Mixture
 from nest.eis import Model, solve_steady
 from nest.constants import R
@@ -24,7 +24,7 @@ def reference_case():
 
     porosity = 0.3
     tortuosity = 1.23 * (1 - porosity) ** (4 / 3) / porosity
-    transport = PorousTransport(dp=600e-9, epsilon=porosity, tau=tortuosity)
+    transport = DustyGas(dp=600e-9, epsilon=porosity, tau=tortuosity)
     fuel = Layer(
         delta=10e-6,
         transport=transport,
