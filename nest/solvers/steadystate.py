@@ -1,0 +1,361 @@
+"""
+Steady-state solver for the Cell model.
+"""
+
+import copy
+from dataclasses import dataclass
+
+import numpy as np
+
+from nest.boundary import BoundaryData
+from nest.cell import Cell, CellState
+from nest.constants import F, R
+from nest.solvers.abstract import NestResult, Solver
+
+_VOLTAGE_SCALE = 0.1  # [V]; typical size of potentials, used to scale the unknowns
+
+
+@dataclass
+class SteadyStateResult(NestResult):
+    """
+    Steady-state solution of the cell.
+
+    Parameters
+    ----------
+    time : float
+        Always 0 for a steady state [s].
+    voltage : float
+        Cell voltage, air minus fuel [V].
+    current_density : np.ndarray
+        Local current density along the channel [A/m^2]; positive in fuel-cell operation.
+    state : CellState
+        Steady cell state.
+    residual : float
+        Largest scaled residual of the steady equations [A/m^2].
+    iterations : int
+        Number of Newton iterations.
+
+    """
+
+    residual: float
+    iterations: int
+
+
+class SteadyStateSolve(Solver):
+    """
+    Newton solver for the steady state of a cell, where all state derivatives are zero.
+
+    Parameters
+    ----------
+    cell : Cell
+        Cell geometry and materials; fuel_channel and air_channel are required.
+    tol : float, optional
+        Largest allowed scaled residual [A/m^2]. Default is 1e-6.
+    xtol : float, optional
+        Also converged when the largest Newton step in scaled unknowns
+        (0.1 V for potentials, inlet total concentration for gases) is below this.
+        Default is 1e-10.
+    maxiter : int, optional
+        Maximum number of Newton iterations. Default is 50.
+
+    Notes
+    -----
+    Each residual is scaled to a current density [A/m^2], so one tolerance covers
+    the charge, pore-gas, and channel-gas balances.
+
+    """
+
+    def __init__(
+        self, tol: float = 1e-6, xtol: float = 1e-10, maxiter: int = 50
+    ):
+        self.tol = tol
+        self.xtol = xtol
+        self.maxiter = maxiter
+
+    def solve(
+        self,
+        cell: Cell,
+        boundary: BoundaryData,
+        mode: str,
+        initial_state: CellState | None = None,
+    ) -> SteadyStateResult:
+        """
+        Find the state where all time derivatives are zero.
+
+        Parameters
+        ----------
+        cell: Cell
+            Cell model to find solve for
+        boundary : BoundaryData
+            Operating point; boundary.V is held in "voltage" mode and boundary.j
+            (mean current density [A/m^2]) in "current" mode.
+        mode : str
+            "voltage" or "current".
+        initial_state : CellState, optional
+            Starting guess; defaults to initial_state(boundary).
+
+        Returns
+        -------
+        SteadyStateResult
+            Steady state, voltage, and local current density.
+
+        """
+        if mode not in ("voltage", "current"):
+            raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
+        T = float(boundary.T)
+        template = (
+            self.initial_state(cell, boundary) if initial_state is None else initial_state
+        )
+        y_scale, residual_scale = self._scales(cell, boundary, template)
+        n_states = y_scale.size
+
+        def unpack(z: np.ndarray) -> tuple[CellState, float]:
+            state = template.from_vector(z[:n_states] * y_scale)
+            voltage = z[n_states] * _VOLTAGE_SCALE if mode == "current" else boundary.V
+            return state, float(voltage)
+
+        def residual(z: np.ndarray) -> np.ndarray:
+            state, voltage = unpack(z)
+            operating_point = copy.copy(boundary)
+            operating_point.V = voltage
+            derivatives = cell._voltage_state_derivative(state, operating_point)
+            balances = residual_scale * derivatives.to_vector()
+            if mode == "voltage":
+                return balances
+            mean_current = np.mean(self._current_density(cell, state, voltage, T))
+            return np.append(balances, mean_current - boundary.j)
+
+        z = template.to_vector() / y_scale
+        if mode == "current":
+            z = np.append(z, self._open_circuit_voltage(template) / _VOLTAGE_SCALE)
+
+        z, max_residual, iterations = self._newton(residual, z)
+
+        state, voltage = unpack(z)
+        return SteadyStateResult(
+            time=0.0,
+            voltage=voltage,
+            current_density=self._current_density(cell, state, voltage, T),
+            cell_state=state,
+            residual=max_residual,
+            iterations=iterations,
+        )
+
+    def initial_state(self, cell: Cell, boundary: BoundaryData) -> CellState:
+        r"""
+        Starting guess: inlet gas everywhere and zero activation overpotentials.
+
+        Parameters
+        ----------
+        cell: Cell
+            Cell model for state extraction
+        boundary : BoundaryData
+            Temperature [K], channel pressures [Pa], and inlet molar flows [mol/s].
+
+        Returns
+        -------
+        CellState
+            Initial cell state.
+
+        Notes
+        -----
+        .. math:: c_i = \frac{n_i}{\sum_j n_j} \frac{P}{R T}
+
+        """
+        cell = cell
+        T = float(boundary.T)
+        n_x = cell.elements
+        n_zf, n_za = cell.electrode_fuel.elements, cell.electrode_air.elements
+        n_zs = cell.grid.n_zs if cell.fuel_support is not None else 0
+
+        def inlet_concentrations(flows, pressure):
+            flows = np.asarray(flows, dtype=float)
+            return flows / flows.sum() * pressure / (R * T)
+
+        c_f = inlet_concentrations(boundary.n_fuel, boundary.fuel_pressure)
+        c_a = inlet_concentrations(boundary.n_air, boundary.air_pressure)
+
+        def fill(c, *shape):
+            return np.broadcast_to(
+                c.reshape((-1,) + (1,) * len(shape)), (c.size, *shape)
+            ).copy()
+
+        c_pf, c_pa = fill(c_f, n_zf, n_x), fill(c_a, n_za, n_x)
+        return CellState(
+            fuel_channel_concentrations=fill(c_f, n_x),
+            fuel_pore_concentrations=c_pf,
+            fuel_electrode_potentials=np.asarray(
+                cell.electrode_fuel.kinetic.V_nernst_half(T, R * T * c_pf)
+            ),
+            air_electrode_potentials=-np.asarray(
+                cell.electrode_air.kinetic.V_nernst_half(T, R * T * c_pa)
+            ),
+            air_pore_concentrations=c_pa,
+            air_channel_concentrations=fill(c_a, n_x),
+            support_pore_concentrations=fill(c_f, n_zs, n_x),
+        )
+
+    def _current_density(
+        self, cell: Cell, state: CellState, voltage: float, T: float
+    ) -> np.ndarray:
+        """
+        Local electrolyte current density [A/m^2], shaped (n_x,).
+
+        Returns
+        -------
+        np.ndarray
+            Current density along the channel [A/m^2]; positive in fuel-cell operation.
+
+        """
+        psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
+        return (-voltage - psi_f[-1] + psi_a[0]) / cell.resistance(T)
+
+    @staticmethod
+    def _open_circuit_voltage(state: CellState) -> float:
+        """
+        Voltage at which the mean current of the state is zero [V].
+
+        Returns
+        -------
+        float
+            Open-circuit voltage of the state [V].
+
+        """
+        psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
+        return float(np.mean(psi_a[0] - psi_f[-1]))
+
+    def _scales(
+        self, cell: Cell, boundary: BoundaryData, template: CellState
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Scales for the unknowns and the residuals, in unpack_states order.
+
+        Returns
+        -------
+        y_scale : np.ndarray
+            Typical size of each unknown [V or mol/m^3].
+        residual_scale : np.ndarray
+            Converts each time derivative to a current density [A/m^2 per unit/s].
+
+        """
+        cell, T = cell, float(boundary.T)
+        fuel, air, support = cell.electrode_fuel, cell.electrode_air, cell.fuel_support
+        if cell.fuel_channel is None or cell.air_channel is None:
+            raise ValueError("Steady solver requires fuel_channel and air_channel")
+        if fuel.capacitance_volumetric is None or air.capacitance_volumetric is None:
+            raise ValueError("Steady solver requires electrode capacitance_volumetric")
+
+        dz_f, dz_a = fuel.delta / fuel.elements, air.delta / air.elements
+        c_ref_f = boundary.fuel_pressure / (R * T)
+        c_ref_a = boundary.air_pressure / (R * T)
+
+        def channel_scale(geometry):
+            return F * geometry.width * geometry.height * geometry.length / cell.area
+
+        support_scale = (
+            0.0
+            if support is None or not cell.grid.n_zs
+            else F * support.transport.epsilon * support.delta / support.elements
+        )
+        # psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps
+        y_scales = (
+            _VOLTAGE_SCALE,
+            _VOLTAGE_SCALE,
+            c_ref_f,
+            c_ref_a,
+            c_ref_f,
+            c_ref_a,
+            c_ref_f,
+        )
+        residual_scales = (
+            fuel.capacitance_volumetric * dz_f,
+            air.capacitance_volumetric * dz_a,
+            F * fuel.transport.epsilon * dz_f,
+            F * air.transport.epsilon * dz_a,
+            channel_scale(cell.fuel_channel),
+            channel_scale(cell.air_channel),
+            support_scale,
+        )
+        sizes = [field.size for field in template.unpack_states()]
+        return np.repeat(y_scales, sizes), np.repeat(residual_scales, sizes)
+
+    def _newton(self, residual, z: np.ndarray) -> tuple[np.ndarray, float, int]:
+        """
+        Damped Newton iteration with a finite-difference Jacobian.
+
+        Parameters
+        ----------
+        residual : callable
+            Scaled residual r(z) [A/m^2].
+        z : np.ndarray
+            Scaled starting guess.
+
+        Returns
+        -------
+        z : np.ndarray
+            Scaled solution.
+        max_residual : float
+            Largest residual at the solution [A/m^2].
+        iterations : int
+            Number of Newton iterations.
+
+        """
+        r = residual(z)
+        for iteration in range(self.maxiter + 1):
+            max_residual = float(np.max(np.abs(r)))
+            if max_residual <= self.tol:
+                return z, max_residual, iteration
+            if iteration == self.maxiter:
+                break
+
+            jacobian = self._jacobian(residual, z, r)
+            try:
+                step = np.linalg.solve(jacobian, -r)
+            except np.linalg.LinAlgError:
+                step = np.linalg.lstsq(jacobian, -r, rcond=None)[0]
+            # Converged to roundoff: stiff balances can keep the residual above tol.
+            if np.max(np.abs(step)) <= self.xtol:
+                return z, max_residual, iteration
+
+            # Halve the step until the residual norm decreases.
+            norm = np.linalg.norm(r)
+            alpha = 1.0
+            while True:
+                z_new = z + alpha * step
+                r_new = residual(z_new)
+                if (
+                    np.all(np.isfinite(r_new))
+                    and np.linalg.norm(r_new) < (1 - 1e-4 * alpha) * norm
+                ):
+                    break
+                alpha /= 2
+                if alpha < 1e-8:
+                    raise RuntimeError(
+                        f"Steady solver line search failed at iteration {iteration}; "
+                        f"max residual {max_residual:.3g} A/m^2"
+                    )
+            z, r = z_new, r_new
+
+        raise RuntimeError(
+            f"Steady solver did not converge in {self.maxiter} iterations; "
+            f"max residual {max_residual:.3g} A/m^2"
+        )
+
+    @staticmethod
+    def _jacobian(residual, z: np.ndarray, r: np.ndarray) -> np.ndarray:
+        """
+        Forward-difference Jacobian of the residual.
+
+        Returns
+        -------
+        np.ndarray
+            Jacobian dr/dz, shaped (r.size, z.size).
+
+        """
+        step = np.sqrt(np.finfo(float).eps) * np.maximum(1.0, np.abs(z))
+        jacobian = np.empty((r.size, z.size))
+        for i in range(z.size):
+            z_step = z.copy()
+            z_step[i] += step[i]
+            jacobian[:, i] = (residual(z_step) - r) / step[i]
+        return jacobian

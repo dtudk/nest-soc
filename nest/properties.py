@@ -497,6 +497,9 @@ class Mixture:
             )
         )
 
+    def __len__(self) -> int:
+        return len(self.species)
+
 
 class BasicSpecies:
     """

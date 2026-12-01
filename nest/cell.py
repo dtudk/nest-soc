@@ -9,7 +9,7 @@ from scipy.integrate import solve_ivp
 from abc import ABC, abstractmethod
 
 from nest.constants import R
-from nest.layers import Layer
+from nest.layers import Layer, interface_flux
 from nest.boundary import BoundaryData
 from nest.properties import Mixture
 
@@ -156,6 +156,121 @@ class WaterGasShift(Reaction):
         K_eq = np.exp(-0.2935 * Z**3 + 0.6351 * Z**2 + 4.1788 * Z + 0.3169)
         return self.rate_T(T) * (x[CO_i] * x[H2O_i] - x[H2_i] * x[CO2_i] / K_eq) * P**2
 
+@dataclass
+class CellState:
+    """
+    Cell state fields; shapes use n_s species, n_z cells across a layer, n_x along the channel.
+
+    Parameters
+    ----------
+    fuel_channel_concentrations, air_channel_concentrations : np.ndarray
+        Channel gas [mol/m^3], shaped (n_s, n_x).
+    fuel_pore_concentrations, air_pore_concentrations : np.ndarray
+        Electrode gas [mol/m^3], shaped (n_s, n_z, n_x).
+    fuel_electrode_potentials, air_electrode_potentials : np.ndarray
+        Electronic-minus-ionic potential [V], shaped (n_z, n_x).
+    support_pore_concentrations : np.ndarray
+        Support gas [mol/m^3], shaped (n_s, n_zs, n_x).
+
+    """
+
+    fuel_channel_concentrations: np.ndarray
+    fuel_pore_concentrations: np.ndarray
+    fuel_electrode_potentials: np.ndarray
+    air_electrode_potentials: np.ndarray
+    air_pore_concentrations: np.ndarray
+    air_channel_concentrations: np.ndarray
+    support_pore_concentrations: np.ndarray
+
+    def unpack_states(self) -> tuple[np.ndarray, ...]:
+        """
+        State fields in solver order.
+
+        Returns
+        -------
+        tuple[np.ndarray, ...]
+            psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps
+
+        """
+        return (
+            self.fuel_electrode_potentials,
+            self.air_electrode_potentials,
+            self.fuel_pore_concentrations,
+            self.air_pore_concentrations,
+            self.fuel_channel_concentrations,
+            self.air_channel_concentrations,
+            self.support_pore_concentrations,
+        )
+
+    def to_vector(self) -> np.ndarray:
+        """
+        Flatten the state into one vector, in unpack_states order.
+
+        Returns
+        -------
+        np.ndarray
+            One-dimensional state vector.
+
+        """
+        return np.concatenate(
+            [np.asarray(field, dtype=float).ravel() for field in self.unpack_states()]
+        )
+
+    def from_vector(self, y: np.ndarray) -> "CellState":
+        """
+        Build a state with the same field shapes as this one from a flat vector.
+
+        Parameters
+        ----------
+        y : np.ndarray
+            One-dimensional state vector, in unpack_states order.
+
+        Returns
+        -------
+        CellState
+            State with the values of y.
+
+        """
+        shapes = [np.shape(field) for field in self.unpack_states()]
+        sizes = [int(np.prod(shape)) for shape in shapes]
+        psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = (
+            part.reshape(shape)
+            for part, shape in zip(np.split(np.asarray(y), np.cumsum(sizes)[:-1]), shapes)
+        )
+        return CellState(
+            fuel_channel_concentrations=c_cf,
+            fuel_pore_concentrations=c_pf,
+            fuel_electrode_potentials=psi_f,
+            air_electrode_potentials=psi_a,
+            air_pore_concentrations=c_pa,
+            air_channel_concentrations=c_ca,
+            support_pore_concentrations=c_ps,
+        )
+
+@dataclass
+class Grid:
+    n_zf: int
+    n_za: int
+    n_x: int
+    n_zs: int
+
+    def unpack(self) -> tuple[int, ...]:
+        return (self.n_zf, self.n_za, self.n_x)
+
+    def state_shapes(self, fuel_species: int, air_species: int) -> tuple[int, ...]:
+        psi_f_n = self.n_x * self.n_zf
+        psi_a_n = self.n_x * self.n_za
+        c_pf_n = psi_f_n * fuel_species
+        c_pa_n = psi_a_n * air_species
+        c_cf_n = self.n_x * fuel_species
+        c_ca_n = self.n_x * air_species
+        c_ps_n = self.n_x * self.n_zs * fuel_species
+        return (psi_f_n, psi_a_n, c_pf_n, c_pa_n, c_cf_n, c_ca_n, c_ps_n)
+
+    def state_len(self, fuel_species: int, air_species: int) -> int:
+        return sum(self.state_shapes(fuel_species, air_species))
+
+
 
 class Cell:
     """
@@ -200,7 +315,7 @@ class Cell:
         delta_channel=0.001,
         fuel_channel: ChannelGeometry | None = None,
         air_channel: ChannelGeometry | None = None,
-        fuel_support=None,
+        fuel_support: Layer | None =None,
         energy_balance: bool = False,
     ):
         self.area = area
@@ -214,6 +329,16 @@ class Cell:
         self.air_channel = air_channel
         self.fuel_support = fuel_support
         self.energy_balance = energy_balance
+
+        self._init_grid()
+
+    def _init_grid(self):
+        self.grid = Grid(
+            self.electrode_fuel.elements,
+            self.electrode_air.elements,
+            self.elements,
+            0 if self.fuel_support is None else self.fuel_support.elements,
+        )
 
     def V_nernst(self, T: float, Ps_fuel: np.ndarray, Ps_air: np.ndarray) -> float:
         """
@@ -347,6 +472,274 @@ class Cell:
 
         return V_th - V_el - V_fuel - V_air
 
+    def Ps_fuel(self, boundary: BoundaryData, j: float) -> np.ndarray:
+        """
+        Partial pressure for fuel channel [Pa]
+        assuming the central difference.
+
+        Parameters
+        ----------
+        boundary : BoundaryData
+            boundary state variables
+        j : float
+            current density [A/m^2]
+
+        Returns
+        -------
+        numpy.ndarray
+            Partial pressure for fuel channel [Pa]
+
+        """
+        return (
+            boundary.Ps_fuel()
+            + (boundary.n_fuel + self.dn_fuel(j, boundary))
+            / sum(boundary.n_fuel + self.dn_fuel(j, boundary))
+            * boundary.P
+        ) / 2
+
+    def Ps_air(self, boundary: BoundaryData, j: float) -> np.ndarray:
+        """
+        Partial pressure for air channel [Pa]
+        assuming the central difference.
+
+        Parameters
+        ----------
+        boundary : BoundaryData
+            boundary state variables
+        j : float
+            current density [A/m^2]
+
+        Returns
+        -------
+        numpy.ndarray
+            Partial pressure for air channel [Pa]
+
+        """
+        return (
+            boundary.Ps_air()
+            + (boundary.n_air + self.dn_air(j))
+            / sum(boundary.n_air + self.dn_air(j))
+            * boundary.P
+        ) / 2
+
+    def build_extraction(
+        self,
+        temperature: float,
+    ):
+        fuel_species = len(self.electrode_fuel.kinetic.gas)
+        air_species = len(self.electrode_air.kinetic.gas)
+        psi_f_n, _, _, _, _, _, _ = self.grid.state_shapes(
+            fuel_species,
+            air_species
+        )
+        state_len = self.grid.state_len(fuel_species, air_species)
+        c = np.zeros(state_len)
+        c[psi_f_n] = 1
+        c[psi_f_n] = -1
+        return -1*(c, 1) / self.resistance
+
+    def resistance(self, temperature: float | np.ndarray) -> float | np.ndarray:
+        r"""
+        Ohmic area-specific resistance between the electrode potential nodes
+        closest to the electrolyte [ohm m^2].
+
+        Parameters
+        ----------
+        temperature : float or numpy.ndarray
+            Temperature [K]; an array gives one resistance per element.
+
+        Returns
+        -------
+        float or numpy.ndarray
+            Area-specific resistance [ohm m^2]
+
+        Notes
+        -----
+        .. math:: R = \frac{\Delta z_f}{2\sigma_f} + \sum_k \frac{\delta_k}{\sigma_k} + \frac{\Delta z_a}{2\sigma_a}
+        """
+        fuel, air = self.electrode_fuel, self.electrode_air
+        # Half of one grid cell in each electrode, plus every electrolyte layer.
+        half_cell_fuel = fuel.asr(temperature) / (2 * fuel.elements)
+        half_cell_air = air.asr(temperature) / (2 * air.elements)
+        electrolyte = sum(layer.asr(temperature) for layer in self.electrolyte)
+        return half_cell_fuel + electrolyte + half_cell_air
+
+    def current_density(self, state, voltage, temperature):
+        c, d = self.build_extraction(temperature)
+
+        return np.dot(c, state) + d*voltage
+
+    def _voltage_state_derivative(
+        self,
+        state: CellState,
+        boundary: BoundaryData,
+    ) -> CellState:
+        r"""
+        Time derivatives of the cell state at the boundary voltage.
+
+        Parameters
+        ----------
+        state : CellState
+            Current cell state.
+        boundary : BoundaryData
+            Voltage (air minus fuel) [V], temperature [K], channel pressures [Pa],
+            and inlet molar flows [mol/s].
+
+        Returns
+        -------
+        CellState
+            State derivatives [V/s and mol/(m^3 s)].
+
+        Notes
+        -----
+        .. math:: \frac{dy}{dt} = f(y, V)
+
+        """
+        if self.fuel_channel is None or self.air_channel is None:
+            raise ValueError("Transient model requires fuel_channel and air_channel")
+        T = float(boundary.T)
+        fuel, air, support = self.electrode_fuel, self.electrode_air, self.fuel_support
+        psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = state.unpack_states()
+
+        # Electrolyte current density [A/m^2]; positive in fuel-cell operation.
+        current = (-boundary.V - psi_f[-1] + psi_a[0]) / self.resistance(T)
+
+        # Electrode charge balances and Faradaic species sources.
+        dpsi_f_dt, fuel_source = fuel.charge_balance(
+            psi_f, c_pf, T, 1, end_current=current
+        )
+        dpsi_a_dt, air_source = air.charge_balance(
+            psi_a, c_pa, T, -1, start_current=current
+        )
+
+        # Fuel-side gas transport, through the support when there is one.
+        if support is not None and self.grid.n_zs:
+            support_to_fuel_flux = interface_flux(
+                support, fuel, c_ps, c_pf, T, fuel.kinetic.gas
+            )
+            dc_ps_dt, flux_s = support.gas_balance(
+                c_ps,
+                T,
+                fuel.kinetic.gas,
+                channel_concentrations=c_cf,
+                end_flux=support_to_fuel_flux,
+            )
+            dc_pf_dt, _ = fuel.gas_balance(
+                c_pf, T, fuel.kinetic.gas, fuel_source, start_flux=support_to_fuel_flux
+            )
+            fuel_channel_flux = flux_s[:, 0]
+        else:
+            dc_ps_dt = np.zeros_like(c_ps)
+            dc_pf_dt, flux_f = fuel.gas_balance(
+                c_pf, T, fuel.kinetic.gas, fuel_source, channel_concentrations=c_cf
+            )
+            fuel_channel_flux = flux_f[:, 0]
+
+        # Air-side gas transport; the air source sign is reversed.
+        dc_pa_dt, flux_a = air.gas_balance(
+            c_pa,
+            T,
+            air.kinetic.gas,
+            -air_source,
+            channel_concentrations=c_ca,
+            channel_at_start=False,
+        )
+        air_channel_flux = -flux_a[:, -1]
+
+        # Channel gas conservation.
+        dc_cf_dt = self.channel_gas_balance(
+            self.fuel_channel,
+            c_cf,
+            fuel_channel_flux,
+            boundary.n_fuel,
+            boundary.fuel_pressure,
+            T,
+        )
+        dc_ca_dt = self.channel_gas_balance(
+            self.air_channel,
+            c_ca,
+            air_channel_flux,
+            boundary.n_air,
+            boundary.air_pressure,
+            T,
+        )
+
+        return CellState(
+            fuel_channel_concentrations=dc_cf_dt,
+            fuel_pore_concentrations=dc_pf_dt,
+            fuel_electrode_potentials=dpsi_f_dt,
+            air_electrode_potentials=dpsi_a_dt,
+            air_pore_concentrations=dc_pa_dt,
+            air_channel_concentrations=dc_ca_dt,
+            support_pore_concentrations=dc_ps_dt,
+        )
+
+    def channel_gas_balance(
+        self,
+        geometry: ChannelGeometry,
+        concentrations: np.ndarray,
+        electrode_flux: np.ndarray,
+        inlet_flows: np.ndarray,
+        pressure: float,
+        T: float,
+    ) -> np.ndarray:
+        r"""
+        Transient gas balance along a channel, with upwind convection.
+
+        Parameters
+        ----------
+        geometry : ChannelGeometry
+            Channel length, width, and height [m].
+        concentrations : np.ndarray
+            Channel concentrations [mol/m^3], shaped (n_s, n_x).
+        electrode_flux : np.ndarray
+            Species flux out of the channel into the cell [mol/(m^2 s)], shaped (n_s, n_x).
+        inlet_flows : np.ndarray
+            Inlet species molar flows [mol/s].
+        pressure : float
+            Channel pressure [Pa].
+        T : float
+            Temperature [K].
+
+        Returns
+        -------
+        np.ndarray
+            Concentration derivatives [mol/(m^3 s)], shaped (n_s, n_x).
+
+        Notes
+        -----
+        .. math:: \frac{dc}{dt} = -\frac{d(u c)}{dx} - \frac{w_{active}}{A_{channel}} N
+
+        """
+        n_x = concentrations.shape[1]
+        spacing = geometry.length / n_x
+        width_active = self.area / geometry.length
+        channel_area = geometry.width * geometry.height
+        total_concentration = pressure / (R * T)
+
+        inlet_flows = np.asarray(inlet_flows, dtype=float)
+        inlet_flow = inlet_flows.sum()
+        inlet_concentrations = inlet_flows / inlet_flow * total_concentration
+
+        # Total molar flow [mol/s] at each face, reduced by exchange with the cell.
+        molar_flow = np.concatenate(
+            (
+                [inlet_flow],
+                inlet_flow
+                - np.cumsum(width_active * spacing * electrode_flux.sum(axis=0)),
+            )
+        )
+        velocity = molar_flow / (total_concentration * channel_area)
+
+        molar_flux = np.empty((concentrations.shape[0], n_x + 1))
+        molar_flux[:, 0] = velocity[0] * inlet_concentrations
+        molar_flux[:, 1:] = velocity[1:] * concentrations
+
+        return (
+            -np.diff(molar_flux, axis=1) / spacing
+            - width_active / channel_area * electrode_flux
+        )
+
     def dn_fuel(self, j: float, boundary: BoundaryData) -> np.ndarray:
         """
         Net molar flow per element [mol/s] - fuel side.
@@ -405,56 +798,6 @@ class Cell:
 
         """
         return self.electrode_air.kinetic.mol_flux(j) * self.area / self.elements
-
-    def Ps_fuel(self, boundary: BoundaryData, j: float) -> np.ndarray:
-        """
-        Partial pressure for fuel channel [Pa]
-        assuming the central difference.
-
-        Parameters
-        ----------
-        boundary : BoundaryData
-            boundary state variables
-        j : float
-            current density [A/m^2]
-
-        Returns
-        -------
-        numpy.ndarray
-            Partial pressure for fuel channel [Pa]
-
-        """
-        return (
-            boundary.Ps_fuel()
-            + (boundary.n_fuel + self.dn_fuel(j, boundary))
-            / sum(boundary.n_fuel + self.dn_fuel(j, boundary))
-            * boundary.P
-        ) / 2
-
-    def Ps_air(self, boundary: BoundaryData, j: float) -> np.ndarray:
-        """
-        Partial pressure for air channel [Pa]
-        assuming the central difference.
-
-        Parameters
-        ----------
-        boundary : BoundaryData
-            boundary state variables
-        j : float
-            current density [A/m^2]
-
-        Returns
-        -------
-        numpy.ndarray
-            Partial pressure for air channel [Pa]
-
-        """
-        return (
-            boundary.Ps_air()
-            + (boundary.n_air + self.dn_air(j))
-            / sum(boundary.n_air + self.dn_air(j))
-            * boundary.P
-        ) / 2
 
     def advance_step_area(self, boundary: BoundaryData, **kwargs) -> BoundaryData:
         """

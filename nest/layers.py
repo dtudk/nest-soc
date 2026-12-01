@@ -2,6 +2,8 @@
 Module providing the classes and functions for the material layers in the single repeating unit.
 """
 
+from typing import overload
+
 import numpy as np
 from scipy.optimize import newton
 from scipy.integrate import solve_ivp
@@ -458,18 +460,18 @@ class Conductivity:
         self.E_act = E_act
         self.theta = theta
 
-    def sigma(self, T: float) -> float:
+    def sigma(self, T: float | np.ndarray) -> float | np.ndarray:
         """
         Material conductivity at given temperature (T) [S/m].
 
         Parameters
         ----------
-        T : float
+        T : float or numpy.ndarray
             Temperature [K]
 
         Returns
         -------
-        float
+        float or numpy.ndarray
             Material conductivity [S/m]
 
         """
@@ -983,10 +985,167 @@ class Layer:
             Ohmic voltage [V]
 
         """
+        return j * self.asr(T, **kwargs)
+
+    @overload
+    def asr(self, T: float, **kwargs) -> float: ...
+    @overload
+    def asr(self, T: np.ndarray, **kwargs) -> np.ndarray: ...
+    def asr(self, T: float | np.ndarray, **kwargs) -> float | np.ndarray:
+        r"""
+        Ohmic area-specific resistance across the layer [ohm m^2].
+
+        Parameters
+        ----------
+        T : float or numpy.ndarray
+            Temperature [K]
+        kwargs:
+            ohm_deg : float
+                material variable for ohmic degradation ratio (if degradation is active)
+
+        Returns
+        -------
+        float or numpy.ndarray
+            Area-specific resistance [ohm m^2]
+
+        Notes
+        -----
+        .. math:: R = \frac{\delta}{\sigma(T)}
+
+        """
         delta = self.delta
         if self.degradation.ohm_active:
             delta += self.degradation.ohm_deg(kwargs["ohm_deg"])
-        return j * delta / self.conductivity.sigma(T)
+        return delta / self.conductivity.sigma(T)
+
+    def charge_balance(
+        self,
+        potential: np.ndarray,
+        concentrations: np.ndarray,
+        T: float,
+        sign: int,
+        *,
+        start_current: float | np.ndarray = 0.0,
+        end_current: float | np.ndarray = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        r"""
+        Transient charge balance in a discretized electrode.
+
+        Parameters
+        ----------
+        potential : numpy.ndarray
+            Electronic-minus-ionic potential [V], shaped (n_z, n_x).
+        concentrations : numpy.ndarray
+            Species concentrations [mol/m^3], shaped (n_s, n_z, n_x).
+        T : float
+            Temperature [K]
+        sign : int
+            Sign of the equilibrium potential: +1 for the fuel electrode, -1 for the air electrode.
+        start_current, end_current : float or numpy.ndarray, optional
+            Ionic current densities at the first and last faces [A/m^2].
+
+        Returns
+        -------
+        potential_rate : numpy.ndarray
+            Potential derivatives [V/s], shaped (n_z, n_x).
+        species_source : numpy.ndarray
+            Faradaic species source [mol/(m^3 s)], shaped (n_s, n_z, n_x).
+
+        Notes
+        -----
+        .. math:: C_{vol} \frac{d\psi}{dt} = \frac{dj_{ion}}{dz} - i_F
+
+        """
+        if self.capacitance_volumetric is None:
+            raise ValueError("charge_balance requires capacitance_volumetric")
+        spacing = self.delta / potential.shape[0]
+        pressures = R * T * concentrations
+
+        overpotential = potential - sign * self.kinetic.V_nernst_half(T, pressures)
+        reaction_current = self.i_F_vol(overpotential, T, pressures)
+
+        ionic_current = np.empty((potential.shape[0] + 1,) + potential.shape[1:])
+        ionic_current[0], ionic_current[-1] = start_current, end_current
+        ionic_current[1:-1] = (
+            self.conductivity.sigma(T) * np.diff(potential, axis=0) / spacing
+        )
+        potential_rate = (
+            np.diff(ionic_current, axis=0) / spacing - reaction_current
+        ) / self.capacitance_volumetric
+        species_source = np.moveaxis(
+            self.kinetic.mol_flux(reaction_current[..., None]), -1, 0
+        )
+        return potential_rate, species_source
+
+    def gas_balance(
+        self,
+        concentrations: np.ndarray,
+        T: float,
+        gas: Mixture,
+        source: float | np.ndarray = 0.0,
+        *,
+        channel_concentrations: np.ndarray | None = None,
+        channel_at_start: bool = True,
+        start_flux: float | np.ndarray = 0.0,
+        end_flux: float | np.ndarray = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        r"""
+        Transient gas balance in a discretized porous layer (electrode or support).
+
+        Parameters
+        ----------
+        concentrations : numpy.ndarray
+            Species concentrations [mol/m^3], shaped (n_s, n_z, n_x).
+        T : float
+            Temperature [K]
+        gas : Mixture
+            Gas in the pores; passed in because a support layer has no reaction gas.
+        source : float or numpy.ndarray, optional
+            Species source per layer volume [mol/(m^3 s)]; zero for a support.
+        channel_concentrations : numpy.ndarray, optional
+            Adjacent channel concentrations [mol/m^3], shaped (n_s, n_x).
+        channel_at_start : bool, optional
+            True places the channel at the first face; False at the last.
+        start_flux, end_flux : float or numpy.ndarray, optional
+            Boundary species fluxes [mol/(m^2 s)]; overridden on the channel face.
+
+        Returns
+        -------
+        dc_dt : numpy.ndarray
+            Concentration derivatives [mol/(m^3 s)], shaped (n_s, n_z, n_x).
+        molar_flux : numpy.ndarray
+            Species fluxes at all faces [mol/(m^2 s)], shaped (n_s, n_z + 1, n_x).
+
+        Notes
+        -----
+        .. math:: \epsilon \frac{dc}{dt} = -\frac{dN}{dz} + S
+
+        """
+        n_species, n_z = concentrations.shape[:2]
+        spacing = self.delta / n_z
+        transport = self.transport
+
+        molar_flux = np.zeros((n_species, n_z + 1) + concentrations.shape[2:])
+        molar_flux[:, 0], molar_flux[:, -1] = start_flux, end_flux
+        if n_z > 1:
+            molar_flux[:, 1:-1] = transport.dusty_gas_flux(
+                T,
+                gas,
+                (concentrations[:, :-1] + concentrations[:, 1:]) / 2,
+                (concentrations[:, 1:] - concentrations[:, :-1]) / spacing,
+            )
+        if channel_concentrations is not None:
+            edge, direction = (0, 1) if channel_at_start else (-1, -1)
+            molar_flux[:, edge] = transport.dusty_gas_flux(
+                T,
+                gas,
+                (concentrations[:, edge] + channel_concentrations) / 2,
+                direction
+                * (concentrations[:, edge] - channel_concentrations)
+                / (spacing / 2),
+            )
+        dc_dt = (-np.diff(molar_flux, axis=1) / spacing + source) / transport.epsilon
+        return dc_dt, molar_flux
 
     def V_act(self, j: float, T: float, Ps=np.array([0]), **kwargs) -> float:
         """
@@ -1065,3 +1224,59 @@ class Layer:
 
         """
         return self.V_ohm(j, T, **kwargs) + self.V_act(j, T, Ps, **kwargs)
+
+
+def interface_flux(
+    first: Layer,
+    second: Layer,
+    c_first: np.ndarray,
+    c_second: np.ndarray,
+    T: float,
+    gas: Mixture,
+) -> np.ndarray:
+    r"""
+    Gas flux across the interface between two porous layers [mol/(m^2 s)].
+
+    Parameters
+    ----------
+    first, second : Layer
+        Layers on each side; the last cell of first touches the first cell of second.
+    c_first, c_second : numpy.ndarray
+        Concentrations [mol/m^3], shaped (n_s, n_z, n_x) for each layer.
+    T : float
+        Temperature [K]
+    gas : Mixture
+        Gas in the pores.
+
+    Returns
+    -------
+    numpy.ndarray
+        Species flux [mol/(m^2 s)], shaped (n_s, n_x); positive from first into second.
+
+    Notes
+    -----
+    .. math:: \Delta c = \left(\frac{\Delta z_1}{2} D_1^{-1} + \frac{\Delta z_2}{2} D_2^{-1}\right) N
+
+    """
+    d1 = first.delta / c_first.shape[1] / 2
+    d2 = second.delta / c_second.shape[1] / 2
+    c1, c2 = c_first[:, -1], c_second[:, 0]
+    face = (d2 * c1 + d1 * c2) / (d1 + d2)
+    if first.transport is second.transport:
+        return first.transport.dusty_gas_flux(T, gas, face, (c2 - c1) / (d1 + d2))
+
+    # Different materials: add the two half-cell transport resistances in series.
+    n_species, n_x = c1.shape
+    basis = np.broadcast_to(np.eye(n_species)[:, None, :], (n_species, n_x, n_species))
+    matrices = [
+        -np.moveaxis(
+            layer.transport.dusty_gas_flux(
+                T, gas, np.broadcast_to(face[..., None], basis.shape), basis
+            ),
+            0,
+            1,
+        )
+        for layer in (first, second)
+    ]
+    resistance = d1 * np.linalg.inv(matrices[0]) + d2 * np.linalg.inv(matrices[1])
+    return -np.linalg.solve(resistance, (c2 - c1).T[..., None])[..., 0].T
