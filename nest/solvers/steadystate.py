@@ -4,13 +4,16 @@ Steady-state solver for the Cell model.
 
 import copy
 from dataclasses import dataclass
-
+from typing import TYPE_CHECKING
 import numpy as np
 
-from nest.boundary import BoundaryData
-from nest.cell import Cell, CellState
+from nest.cell import CellState
 from nest.constants import F, R
 from nest.solvers.abstract import NestResult, Solver
+
+if TYPE_CHECKING:
+    from nest.boundary import BoundaryData
+    from nest.cell import Cell
 
 _VOLTAGE_SCALE = 0.1  # [V]; typical size of potentials, used to scale the unknowns
 
@@ -65,9 +68,7 @@ class SteadyStateSolve(Solver):
 
     """
 
-    def __init__(
-        self, tol: float = 1e-6, xtol: float = 1e-10, maxiter: int = 50
-    ):
+    def __init__(self, tol: float = 1e-6, xtol: float = 1e-10, maxiter: int = 50):
         self.tol = tol
         self.xtol = xtol
         self.maxiter = maxiter
@@ -104,7 +105,9 @@ class SteadyStateSolve(Solver):
             raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
         T = float(boundary.T)
         template = (
-            self.initial_state(cell, boundary) if initial_state is None else initial_state
+            self.initial_state(cell, boundary)
+            if initial_state is None
+            else initial_state
         )
         y_scale, residual_scale = self._scales(cell, boundary, template)
         n_states = y_scale.size
@@ -126,14 +129,17 @@ class SteadyStateSolve(Solver):
             return np.append(balances, mean_current - boundary.j)
 
         z = template.to_vector() / y_scale
+        # Concentrations must stay positive; potentials (first two fields) and voltage may not
+        sizes = [field.size for field in template.unpack_states()]
+        positive = np.repeat([False, False, True, True, True, True, True], sizes)
         if mode == "current":
             z = np.append(z, self._open_circuit_voltage(template) / _VOLTAGE_SCALE)
+            positive = np.append(positive, False)
 
-        z, max_residual, iterations = self._newton(residual, z)
+        z, max_residual, iterations = self._newton(residual, z, positive)
 
         state, voltage = unpack(z)
         return SteadyStateResult(
-            time=0.0,
             voltage=voltage,
             current_density=self._current_density(cell, state, voltage, T),
             cell_state=state,
@@ -279,7 +285,9 @@ class SteadyStateSolve(Solver):
         sizes = [field.size for field in template.unpack_states()]
         return np.repeat(y_scales, sizes), np.repeat(residual_scales, sizes)
 
-    def _newton(self, residual, z: np.ndarray) -> tuple[np.ndarray, float, int]:
+    def _newton(
+        self, residual, z: np.ndarray, positive: np.ndarray | None = None
+    ) -> tuple[np.ndarray, float, int]:
         """
         Damped Newton iteration with a finite-difference Jacobian.
 
@@ -289,6 +297,8 @@ class SteadyStateSolve(Solver):
             Scaled residual r(z) [A/m^2].
         z : np.ndarray
             Scaled starting guess.
+        positive : np.ndarray, optional
+            Boolean mask of unknowns that must stay positive (concentrations).
 
         Returns
         -------
@@ -317,9 +327,10 @@ class SteadyStateSolve(Solver):
             if np.max(np.abs(step)) <= self.xtol:
                 return z, max_residual, iteration
 
-            # Halve the step until the residual norm decreases.
+            # Start from the largest step that keeps the concentrations positive,
+            # then halve it until the residual norm decreases.
             norm = np.linalg.norm(r)
-            alpha = 1.0
+            alpha = self._max_step(z, step, positive)
             while True:
                 z_new = z + alpha * step
                 r_new = residual(z_new)
@@ -340,6 +351,45 @@ class SteadyStateSolve(Solver):
             f"Steady solver did not converge in {self.maxiter} iterations; "
             f"max residual {max_residual:.3g} A/m^2"
         )
+
+    @staticmethod
+    def _max_step(
+        z: np.ndarray,
+        step: np.ndarray,
+        positive: np.ndarray | None,
+        fraction: float = 0.99,
+    ) -> float:
+        r"""
+        Largest step length (at most 1) that keeps the positive unknowns positive.
+
+        Parameters
+        ----------
+        z : np.ndarray
+            Current scaled unknowns.
+        step : np.ndarray
+            Newton step.
+        positive : np.ndarray or None
+            Boolean mask of unknowns that must stay positive; None means no limit.
+        fraction : float, optional
+            Fraction of the distance to zero that may be covered. Default is 0.99.
+
+        Returns
+        -------
+        float
+            Step length alpha in (0, 1].
+
+        Notes
+        -----
+        .. math:: \alpha = \min\left(1, \; f \min_{i:\, \Delta z_i < 0} \frac{z_i}{-\Delta z_i}\right)
+
+        """
+        if positive is None:
+            return 1.0
+        # Only unknowns that are positive now and decrease along the step can cross zero
+        shrinking = positive & (step < 0) & (z > 0)
+        if not np.any(shrinking):
+            return 1.0
+        return float(min(1.0, fraction * np.min(z[shrinking] / -step[shrinking])))
 
     @staticmethod
     def _jacobian(residual, z: np.ndarray, r: np.ndarray) -> np.ndarray:
