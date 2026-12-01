@@ -439,7 +439,9 @@ class Cell:
         c[x, psi_f_n + x] = conductance  # psi_a[0]: first air row
         return c, -conductance
 
-    def resistance(self, temperature: float | np.ndarray) -> float | np.ndarray:
+    def resistance(
+        self, temperature: float | np.ndarray, degradation: np.ndarray | None = None
+    ) -> float | np.ndarray:
         r"""
         Ohmic area-specific resistance between the electrode potential nodes
         closest to the electrolyte [ohm m^2].
@@ -448,6 +450,10 @@ class Cell:
         ----------
         temperature : float or numpy.ndarray
             Temperature [K]; an array gives one resistance per element.
+        degradation : numpy.ndarray, optional
+            Degradation material variables y (layout of Cell.degradation_by_layer);
+            the ohm_deg values thicken the electrolyte layers, giving one resistance
+            per element. None (default) uses the beginning-of-life values.
 
         Returns
         -------
@@ -459,10 +465,14 @@ class Cell:
         .. math:: R = \frac{\Delta z_f}{2\sigma_f} + \sum_k \frac{\delta_k}{\sigma_k} + \frac{\Delta z_a}{2\sigma_a}
         """
         fuel, air = self.electrode_fuel, self.electrode_air
+        ohm_deg = self.degradation_by_layer(degradation)["electrolyte"]
         # Half of one grid cell in each electrode, plus every electrolyte layer.
         half_cell_fuel = fuel.asr(temperature) / (2 * fuel.elements)
         half_cell_air = air.asr(temperature) / (2 * air.elements)
-        electrolyte = sum(layer.asr(temperature) for layer in self.electrolyte)
+        electrolyte = sum(
+            layer.asr(temperature) if m is None else layer.asr(temperature, ohm_deg=m)
+            for layer, m in zip(self.electrolyte, ohm_deg)
+        )
         return half_cell_fuel + electrolyte + half_cell_air
 
     def current_density(
@@ -495,6 +505,7 @@ class Cell:
         self,
         state: CellState,
         boundary: BoundaryData,
+        degradation: np.ndarray | None = None,
     ) -> CellState:
         r"""
         Time derivatives of the cell state at the boundary voltage.
@@ -506,6 +517,10 @@ class Cell:
         boundary : BoundaryData
             Voltage (air minus fuel) [V], temperature [K], channel pressures [Pa],
             and inlet molar flows [mol/s].
+        degradation : numpy.ndarray, optional
+            Degradation material variables y (layout of Cell.degradation_by_layer):
+            pol_deg scales the electrode exchange currents and ohm_deg thickens the
+            electrolyte layers. None (default): no degradation.
 
         Returns
         -------
@@ -523,15 +538,17 @@ class Cell:
         fuel, air, support = self.electrode_fuel, self.electrode_air, self.fuel_support
         psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = state.unpack_states()
 
+        by_layer = self.degradation_by_layer(degradation)
+
         # Electrolyte current density [A/m^2]; positive in fuel-cell operation.
-        current = (-boundary.V - psi_f[-1] + psi_a[0]) / self.resistance(T)
+        current = (-boundary.V - psi_f[-1] + psi_a[0]) / self.resistance(T, degradation)
 
         # Electrode charge balances and Faradaic species sources.
         dpsi_f_dt, fuel_source = fuel.charge_balance(
-            psi_f, c_pf, T, 1, end_current=current
+            psi_f, c_pf, T, 1, end_current=current, pol_deg=by_layer["fuel"]
         )
         dpsi_a_dt, air_source = air.charge_balance(
-            psi_a, c_pa, T, -1, start_current=current
+            psi_a, c_pa, T, -1, start_current=current, pol_deg=by_layer["air"]
         )
 
         # Fuel-side gas transport, through the support when there is one.
@@ -715,6 +732,76 @@ class Cell:
                 counter += 1
         return counter
 
+    def initial_degradation(self) -> np.ndarray:
+        """
+        Beginning-of-life degradation material variables y, as in Cell.solve_for_time.
+
+        Returns
+        -------
+        np.ndarray
+            m0 of each active model for each element (pol_deg, then ohm_deg), then 0
+            for the integrated power density; layout of Cell.degradation_by_layer.
+
+        """
+        pol = [
+            electrode.degradation.m0
+            for electrode in (self.electrode_fuel, self.electrode_air)
+            if electrode.degradation.pol_active
+        ]
+        ohm = [
+            layer.degradation.m0
+            for layer in self.electrolyte
+            if layer.degradation.ohm_active
+        ]
+        return np.concatenate(
+            (np.tile(pol, self.elements), np.tile(ohm, self.elements), [0.0])
+        )
+
+    def degradation_by_layer(self, y: np.ndarray | None) -> dict:
+        """
+        Split the degradation material variables y into per-layer arrays.
+
+        Parameters
+        ----------
+        y : np.ndarray or None
+            Material variables, as in Cell.advance_time_step: pol_deg for each element
+            (fuel then air electrode, where active), then ohm_deg for each element (each
+            active electrolyte layer), optionally followed by the integrated power.
+
+        Returns
+        -------
+        dict
+            "fuel" and "air": pol_deg per element, shaped (n_x,), or None if not
+            active; "electrolyte": list with ohm_deg per element (or None) for each
+            electrolyte layer. All None when y is None.
+
+        """
+        layers = {
+            "fuel": None,
+            "air": None,
+            "electrolyte": [None] * len(self.electrolyte),
+        }
+        if y is None:
+            return layers
+        n_x, n_pol, n_ohm = self.elements, self.count_pol_deg(), self.count_ohm_deg()
+        y = np.asarray(y, dtype=float)
+        pol = y[: n_pol * n_x].reshape(n_x, n_pol)
+        ohm = y[n_pol * n_x : (n_pol + n_ohm) * n_x].reshape(n_x, n_ohm)
+        i = 0
+        for key, electrode in (
+            ("fuel", self.electrode_fuel),
+            ("air", self.electrode_air),
+        ):
+            if electrode.degradation.pol_active:
+                layers[key] = pol[:, i]
+                i += 1
+        i = 0
+        for k, layer in enumerate(self.electrolyte):
+            if layer.degradation.ohm_active:
+                layers["electrolyte"][k] = ohm[:, i]
+                i += 1
+        return layers
+
     def degradation_rate(
         self,
         state: CellState,
@@ -759,7 +846,12 @@ class Cell:
         fuel, air = self.electrode_fuel, self.electrode_air
         n_x = self.elements
         n_pol, n_ohm = self.count_pol_deg(), self.count_ohm_deg()
-        current = self.current_density(state, voltage, T)
+        # Local current with the degraded resistance (ohm_deg of the electrolyte layers)
+        current = (
+            -voltage
+            - state.fuel_electrode_potentials[-1]
+            + state.air_electrode_potentials[0]
+        ) / self.resistance(T, y)
 
         # Reaction-site gas: pores of the node next to the electrolyte, shaped (n_s, n_x)
         Ps_fuel_site = R * T * state.fuel_pore_concentrations[:, -1]

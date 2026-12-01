@@ -79,6 +79,7 @@ class SteadyStateSolve(Solver):
         boundary: BoundaryData,
         mode: str = "voltage",
         initial_state: CellState | None = None,
+        degradation: np.ndarray | None = None,
     ) -> SteadyStateResult:
         """
         Find the state where all time derivatives are zero.
@@ -94,6 +95,9 @@ class SteadyStateSolve(Solver):
             "voltage" (default) or "current".
         initial_state : CellState, optional
             Starting guess; defaults to initial_state(boundary).
+        degradation : np.ndarray, optional
+            Degradation material variables y (layout of Cell.degradation_by_layer);
+            None (default) for no degradation.
 
         Returns
         -------
@@ -121,11 +125,15 @@ class SteadyStateSolve(Solver):
             state, voltage = unpack(z)
             operating_point = copy.copy(boundary)
             operating_point.V = voltage
-            derivatives = cell._voltage_state_derivative(state, operating_point)
+            derivatives = cell._voltage_state_derivative(
+                state, operating_point, degradation
+            )
             balances = residual_scale * derivatives.to_vector()
             if mode == "voltage":
                 return balances
-            mean_current = np.mean(self._current_density(cell, state, voltage, T))
+            mean_current = np.mean(
+                self._current_density(cell, state, voltage, T, degradation)
+            )
             return np.append(balances, mean_current - boundary.j)
 
         z = template.to_vector() / y_scale
@@ -141,7 +149,7 @@ class SteadyStateSolve(Solver):
         state, voltage = unpack(z)
         return SteadyStateResult(
             voltage=voltage,
-            current_density=self._current_density(cell, state, voltage, T),
+            current_density=self._current_density(cell, state, voltage, T, degradation),
             cell_state=state,
             residual=max_residual,
             iterations=iterations,
@@ -202,7 +210,12 @@ class SteadyStateSolve(Solver):
         )
 
     def _current_density(
-        self, cell: Cell, state: CellState, voltage: float, T: float
+        self,
+        cell: Cell,
+        state: CellState,
+        voltage: float,
+        T: float,
+        degradation: np.ndarray | None = None,
     ) -> np.ndarray:
         """
         Local electrolyte current density [A/m^2], shaped (n_x,).
@@ -214,7 +227,7 @@ class SteadyStateSolve(Solver):
 
         """
         psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
-        return (-voltage - psi_f[-1] + psi_a[0]) / cell.resistance(T)
+        return (-voltage - psi_f[-1] + psi_a[0]) / cell.resistance(T, degradation)
 
     @staticmethod
     def _open_circuit_voltage(state: CellState) -> float:

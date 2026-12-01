@@ -19,6 +19,34 @@ from nest.transports import (
 )
 
 
+def _elementwise(function, m):
+    """
+    Evaluate a scalar degradation function for a scalar or an array of material values.
+
+    The degradation models are written for one material value (some use if/max), while
+    the resolved cell model holds one value per element along the channel.
+
+    Parameters
+    ----------
+    function : Callable
+        Degradation function of one material value (e.g. Degradation.pol_deg).
+    m : float or numpy.ndarray
+        Material value(s), e.g. one per element along the channel.
+
+    Returns
+    -------
+    float or numpy.ndarray
+        function(m), with the shape of m.
+
+    """
+    if np.ndim(m) == 0:
+        return function(m)
+    m = np.asarray(m, dtype=float)
+    return np.array([function(value) for value in m.ravel()], dtype=float).reshape(
+        m.shape
+    )
+
+
 class Conductivity:
     """
     Generic conductivity model.
@@ -133,7 +161,7 @@ class Layer:
             )
         return self.transport
 
-    def i_F_vol(self, V, T, Ps):
+    def i_F_vol(self, V, T, Ps, pol_deg=None):
         """
         Volumetric Faradaic current [A/m^3] for TPB-based Butler-Volmer kinetics.
 
@@ -145,6 +173,10 @@ class Layer:
             Temperature [K].
         Ps : numpy.ndarray
             Partial pressures [Pa], with species on the first axis.
+        pol_deg : float or numpy.ndarray, optional
+            Material variable for polarization degradation (one per element along the
+            channel); scales the exchange current by degradation.pol_deg, as in V_act.
+            None (default) leaves the exchange current unchanged.
 
         Returns
         -------
@@ -158,7 +190,10 @@ class Layer:
             raise TypeError("i_F_vol requires a ButlerVolmer kinetic model")
         if self.tpb_density is None:
             raise ValueError("i_F_vol requires tpb_density")
-        return self.tpb_density * self.kinetic.j(V, T, self.kinetic.j_0(T, Ps))
+        j_0 = self.kinetic.j_0(T, Ps)
+        if pol_deg is not None and self.degradation.pol_active:
+            j_0 = j_0 * _elementwise(self.degradation.pol_deg, pol_deg)
+        return self.tpb_density * self.kinetic.j(V, T, j_0)
 
     def V_ohm(self, j: float, T: float, **kwargs) -> float:
         """
@@ -198,9 +233,10 @@ class Layer:
         T : float or numpy.ndarray
             Temperature [K]
         kwargs:
-            ohm_deg : float
-                material variable for ohmic degradation ratio (if degradation is active);
-                defaults to the beginning-of-life value degradation.m0
+            ohm_deg : float or numpy.ndarray
+                material variable for ohmic degradation ratio (if degradation is active),
+                e.g. one per element along the channel; defaults to the
+                beginning-of-life value degradation.m0
 
         Returns
         -------
@@ -214,8 +250,8 @@ class Layer:
         """
         delta = self.delta
         if self.degradation.ohm_active:
-            delta += self.degradation.ohm_deg(
-                kwargs.get("ohm_deg", self.degradation.m0)
+            delta = delta + _elementwise(
+                self.degradation.ohm_deg, kwargs.get("ohm_deg", self.degradation.m0)
             )
         return delta / self.conductivity.sigma(T)
 
@@ -228,6 +264,7 @@ class Layer:
         *,
         start_current: float | np.ndarray = 0.0,
         end_current: float | np.ndarray = 0.0,
+        pol_deg: float | np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         r"""
         Transient charge balance in a discretized electrode.
@@ -244,6 +281,8 @@ class Layer:
             Sign of the equilibrium potential: +1 for the fuel electrode, -1 for the air electrode.
         start_current, end_current : float or numpy.ndarray, optional
             Ionic current densities at the first and last faces [A/m^2].
+        pol_deg : float or numpy.ndarray, optional
+            Material variable for polarization degradation, shaped (n_x,); see i_F_vol.
 
         Returns
         -------
@@ -263,7 +302,7 @@ class Layer:
         pressures = R * T * concentrations
 
         overpotential = potential - sign * self.kinetic.V_nernst_half(T, pressures)
-        reaction_current = self.i_F_vol(overpotential, T, pressures)
+        reaction_current = self.i_F_vol(overpotential, T, pressures, pol_deg=pol_deg)
 
         ionic_current = np.empty((potential.shape[0] + 1,) + potential.shape[1:])
         ionic_current[0], ionic_current[-1] = start_current, end_current
