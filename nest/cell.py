@@ -522,21 +522,40 @@ class Cell:
             * boundary.P
         ) / 2
 
-    def build_extraction(
-        self,
-        temperature: float,
-    ):
+    def build_extraction(self, temperature: float) -> tuple[np.ndarray, float]:
+        r"""
+        Linear map from the flat state and voltage to the local current density.
+
+        Parameters
+        ----------
+        temperature : float
+            Temperature [K]
+
+        Returns
+        -------
+        c : np.ndarray
+            Extraction matrix [S/m^2], shaped (n_x, state length), for the
+            CellState.to_vector layout.
+        d : float
+            Voltage coefficient [S/m^2].
+
+        Notes
+        -----
+        .. math:: j = c\,y + d\,V = \frac{\psi_a^{(0)} - \psi_f^{(-1)} - V}{R}
+
+        """
         fuel_species = len(self.electrode_fuel.kinetic.gas)
         air_species = len(self.electrode_air.kinetic.gas)
-        psi_f_n, _, _, _, _, _, _ = self.grid.state_shapes(
-            fuel_species,
-            air_species
-        )
+        psi_f_n = self.grid.state_shapes(fuel_species, air_species)[0]
         state_len = self.grid.state_len(fuel_species, air_species)
-        c = np.zeros(state_len)
-        c[psi_f_n] = 1
-        c[psi_f_n] = -1
-        return -1*(c, 1) / self.resistance
+        n_x, n_zf = self.grid.n_x, self.grid.n_zf
+        conductance = 1 / float(self.resistance(temperature))
+
+        x = np.arange(n_x)
+        c = np.zeros((n_x, state_len))
+        c[x, (n_zf - 1) * n_x + x] = -conductance  # psi_f[-1]: last fuel row
+        c[x, psi_f_n + x] = conductance  # psi_a[0]: first air row
+        return c, -conductance
 
     def resistance(self, temperature: float | np.ndarray) -> float | np.ndarray:
         r"""
@@ -564,10 +583,31 @@ class Cell:
         electrolyte = sum(layer.asr(temperature) for layer in self.electrolyte)
         return half_cell_fuel + electrolyte + half_cell_air
 
-    def current_density(self, state, voltage, temperature):
-        c, d = self.build_extraction(temperature)
+    def current_density(
+        self, state: CellState | np.ndarray, voltage: float, temperature: float
+    ) -> np.ndarray:
+        """
+        Local current density through the electrolyte [A/m^2].
 
-        return np.dot(c, state) + d*voltage
+        Parameters
+        ----------
+        state : CellState or np.ndarray
+            Cell state, or its flat vector from CellState.to_vector.
+        voltage : float
+            Cell voltage, air minus fuel [V]
+        temperature : float
+            Temperature [K]
+
+        Returns
+        -------
+        np.ndarray
+            Current density along the channel [A/m^2], shaped (n_x,);
+            positive in fuel-cell operation.
+
+        """
+        y = state.to_vector() if isinstance(state, CellState) else np.asarray(state)
+        c, d = self.build_extraction(temperature)
+        return c @ y + d * voltage
 
     def _voltage_state_derivative(
         self,

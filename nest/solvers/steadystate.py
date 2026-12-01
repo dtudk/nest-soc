@@ -28,7 +28,7 @@ class SteadyStateResult(NestResult):
         Cell voltage, air minus fuel [V].
     current_density : np.ndarray
         Local current density along the channel [A/m^2]; positive in fuel-cell operation.
-    state : CellState
+    cell_state : CellState
         Steady cell state.
     residual : float
         Largest scaled residual of the steady equations [A/m^2].
@@ -76,7 +76,7 @@ class SteadyStateSolve(Solver):
         self,
         cell: Cell,
         boundary: BoundaryData,
-        mode: str,
+        mode: str = "voltage",
         initial_state: CellState | None = None,
     ) -> SteadyStateResult:
         """
@@ -89,8 +89,8 @@ class SteadyStateSolve(Solver):
         boundary : BoundaryData
             Operating point; boundary.V is held in "voltage" mode and boundary.j
             (mean current density [A/m^2]) in "current" mode.
-        mode : str
-            "voltage" or "current".
+        mode : str, optional
+            "voltage" (default) or "current".
         initial_state : CellState, optional
             Starting guess; defaults to initial_state(boundary).
 
