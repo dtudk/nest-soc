@@ -6,16 +6,16 @@ from conftest import make_resolved_cell
 
 from nest.cell import Cell
 from nest.eis import Model, solve_steady
-from nest.solvers.steadystate import SteadyStateSolve
+from nest.solvers.steadystate import SteadyStateSolver
 
 
 def _ocv(cell, boundary):
-    solver = SteadyStateSolve()
+    solver = SteadyStateSolver()
     return solver._open_circuit_voltage(solver.initial_state(cell, boundary))
 
 
 def test_voltage_mode_converges(resolved_cell, make_boundary):
-    solver = SteadyStateSolve()
+    solver = SteadyStateSolver()
     boundary = make_boundary()
     boundary.V = _ocv(resolved_cell, boundary) - 0.1
     result = solver.solve(resolved_cell, boundary, "voltage")
@@ -32,7 +32,7 @@ def test_voltage_mode_converges(resolved_cell, make_boundary):
 def test_open_circuit_gives_zero_current(resolved_cell, make_boundary):
     boundary = make_boundary()
     boundary.V = _ocv(resolved_cell, boundary)
-    result = SteadyStateSolve().solve(resolved_cell, boundary, "voltage")
+    result = SteadyStateSolver().solve(resolved_cell, boundary, "voltage")
 
     assert np.max(np.abs(result.current_density)) < 1e-3
 
@@ -40,7 +40,7 @@ def test_open_circuit_gives_zero_current(resolved_cell, make_boundary):
 def test_current_sign_fuel_cell_and_electrolysis(resolved_cell, make_boundary):
     boundary = make_boundary()
     ocv = _ocv(resolved_cell, boundary)
-    solver = SteadyStateSolve()
+    solver = SteadyStateSolver()
 
     boundary.V = ocv - 0.1
     fuel_cell = solver.solve(resolved_cell, boundary, "voltage")
@@ -52,7 +52,7 @@ def test_current_sign_fuel_cell_and_electrolysis(resolved_cell, make_boundary):
 
 
 def test_current_mode_round_trip(resolved_cell, make_boundary):
-    solver = SteadyStateSolve()
+    solver = SteadyStateSolver()
     boundary = make_boundary(j=2000.0)
     by_current = solver.solve(resolved_cell, boundary, "current")
     assert np.mean(by_current.current_density) == pytest.approx(2000.0, rel=1e-6)
@@ -69,7 +69,7 @@ def test_matches_eis_steady_solver(resolved_cell, make_boundary):
     """The EIS model solves the same equations with a different algorithm."""
     boundary = make_boundary()
     boundary.V = _ocv(resolved_cell, boundary) - 0.05
-    result = SteadyStateSolve().solve(resolved_cell, boundary, "voltage")
+    result = SteadyStateSolver().solve(resolved_cell, boundary, "voltage")
 
     model = Model(resolved_cell, boundary, n_x=4, n_zf=2, n_za=2, n_zs=2)
     reference = solve_steady(model, boundary.V)
@@ -79,7 +79,7 @@ def test_matches_eis_steady_solver(resolved_cell, make_boundary):
 
 def test_infinite_conductivity_matches_large_conductivity(make_boundary):
     boundary = make_boundary(j=2000.0)
-    solver = SteadyStateSolve()
+    solver = SteadyStateSolver()
     large = solver.solve(make_resolved_cell(sigma=1e6), boundary, "current")
     infinite = solver.solve(make_resolved_cell(sigma=np.inf), boundary, "current")
 
@@ -99,7 +99,7 @@ def test_lumped_style_layers(lumped_style_cell, make_boundary):
     boundary = make_boundary()
     ocv = _ocv(lumped_style_cell, boundary)
     boundary.V = ocv - 0.1
-    result = SteadyStateSolve().solve(lumped_style_cell, boundary, "voltage")
+    result = SteadyStateSolver().solve(lumped_style_cell, boundary, "voltage")
 
     assert result.residual <= 1e-4
     assert np.all(result.current_density > 0)
@@ -107,7 +107,7 @@ def test_lumped_style_layers(lumped_style_cell, make_boundary):
 
 
 def test_warm_start_needs_fewer_iterations(resolved_cell, make_boundary):
-    solver = SteadyStateSolve()
+    solver = SteadyStateSolver()
     boundary = make_boundary()
     boundary.V = _ocv(resolved_cell, boundary) - 0.1
     cold = solver.solve(resolved_cell, boundary, "voltage")
@@ -123,7 +123,7 @@ def test_degradation_changes_the_resistance(make_boundary):
     cell = make_resolved_cell(with_oxide=True)
     boundary = make_boundary()
     boundary.V = _ocv(cell, boundary) - 0.1
-    solver = SteadyStateSolve()
+    solver = SteadyStateSolver()
 
     fresh = solver.solve(cell, boundary, "voltage")
     beginning = solver.solve(
@@ -140,7 +140,7 @@ def test_degradation_changes_the_resistance(make_boundary):
 
 def test_invalid_mode_raises(resolved_cell, make_boundary):
     with pytest.raises(ValueError, match="mode"):
-        SteadyStateSolve().solve(resolved_cell, make_boundary(), "power")
+        SteadyStateSolver().solve(resolved_cell, make_boundary(), "power")
 
 
 def test_missing_channels_raise(resolved_cell, make_boundary):
@@ -151,7 +151,7 @@ def test_missing_channels_raise(resolved_cell, make_boundary):
         electrode_air=resolved_cell.electrode_air,
     )
     with pytest.raises(ValueError, match="channel"):
-        SteadyStateSolve().solve(cell, make_boundary(), "voltage")
+        SteadyStateSolver().solve(cell, make_boundary(), "voltage")
 
 
 def test_max_step_keeps_positive_unknowns_positive():
@@ -159,19 +159,19 @@ def test_max_step_keeps_positive_unknowns_positive():
     step = np.array([-2.0, 0.1, -10.0])
     positive = np.array([True, True, False])
 
-    alpha = SteadyStateSolve._max_step(z, step, positive)
+    alpha = SteadyStateSolver._max_step(z, step, positive)
 
     assert alpha == pytest.approx(0.99 * 0.5)
     assert np.all((z + alpha * step)[positive] > 0)
-    assert SteadyStateSolve._max_step(z, step, None) == 1.0
-    assert SteadyStateSolve._max_step(z, -step * 0 + 1.0, positive) == 1.0
+    assert SteadyStateSolver._max_step(z, step, None) == 1.0
+    assert SteadyStateSolver._max_step(z, -step * 0 + 1.0, positive) == 1.0
 
 
 def test_newton_solves_a_nonlinear_system():
     def residual(z):
         return np.array([z[0] ** 2 - 4.0, z[0] * z[1] - 6.0])
 
-    z, max_residual, iterations = SteadyStateSolve(tol=1e-10)._newton(
+    z, max_residual, iterations = SteadyStateSolver(tol=1e-10)._newton(
         residual, np.array([1.0, 1.0])
     )
 

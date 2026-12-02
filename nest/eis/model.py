@@ -343,6 +343,14 @@ class Model:
         psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = self.unpack_state(y)
         fuel, air, T = self.cell.electrode_fuel, self.cell.electrode_air, self.T
 
+        # Channel gas seen by the electrodes: mean of each element's inlet and outlet face
+        c_cf_electrode = self.cell.channel_electrode_concentrations(
+            c_cf, self.boundary.n_fuel, self.fuel_pressure, T
+        )
+        c_ca_electrode = self.cell.channel_electrode_concentrations(
+            c_ca, self.boundary.n_air, self.air_pressure, T
+        )
+
         # Electrolyte current density [A/m²].
         current = self.current_density(y, voltage)
 
@@ -364,7 +372,7 @@ class Model:
                 c_ps,
                 T,
                 fuel.kinetic.gas,
-                channel_concentrations=c_cf,
+                channel_concentrations=c_cf_electrode,
                 end_flux=support_to_fuel_flux,
             )
             dc_pf_dt, _ = fuel.gas_balance(
@@ -382,7 +390,7 @@ class Model:
                 T,
                 fuel.kinetic.gas,
                 fuel_source,
-                channel_concentrations=c_cf,
+                channel_concentrations=c_cf_electrode,
             )
             fuel_channel_flux = flux_f_gas[:, 0]
 
@@ -392,7 +400,7 @@ class Model:
             T,
             air.kinetic.gas,
             -air_source,
-            channel_concentrations=c_ca,
+            channel_concentrations=c_ca_electrode,
             channel_at_start=False,
         )
         air_channel_flux = -flux_a_gas[:, -1]

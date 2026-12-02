@@ -555,6 +555,14 @@ class Cell:
 
         by_layer = self.degradation_by_layer(degradation)
 
+        # Channel gas seen by the electrodes: mean of each element's inlet and outlet face
+        c_cf_electrode = self.channel_electrode_concentrations(
+            c_cf, boundary.n_fuel, boundary.fuel_pressure, T
+        )
+        c_ca_electrode = self.channel_electrode_concentrations(
+            c_ca, boundary.n_air, boundary.air_pressure, T
+        )
+
         # Electrolyte current density [A/m^2]; positive in fuel-cell operation.
         current = (-boundary.V - psi_f[-1] + psi_a[0]) / self.resistance(T, degradation)
 
@@ -575,7 +583,7 @@ class Cell:
                 c_ps,
                 T,
                 fuel.kinetic.gas,
-                channel_concentrations=c_cf,
+                channel_concentrations=c_cf_electrode,
                 end_flux=support_to_fuel_flux,
             )
             dc_pf_dt, _ = fuel.gas_balance(
@@ -585,7 +593,11 @@ class Cell:
         else:
             dc_ps_dt = np.zeros_like(c_ps)
             dc_pf_dt, flux_f = fuel.gas_balance(
-                c_pf, T, fuel.kinetic.gas, fuel_source, channel_concentrations=c_cf
+                c_pf,
+                T,
+                fuel.kinetic.gas,
+                fuel_source,
+                channel_concentrations=c_cf_electrode,
             )
             fuel_channel_flux = flux_f[:, 0]
 
@@ -595,7 +607,7 @@ class Cell:
             T,
             air.kinetic.gas,
             -air_source,
-            channel_concentrations=c_ca,
+            channel_concentrations=c_ca_electrode,
             channel_at_start=False,
         )
         air_channel_flux = -flux_a[:, -1]
@@ -627,6 +639,46 @@ class Cell:
             air_channel_concentrations=dc_ca_dt,
             support_pore_concentrations=dc_ps_dt,
         )
+
+    @staticmethod
+    def channel_electrode_concentrations(
+        concentrations: np.ndarray,
+        inlet_flows: np.ndarray,
+        pressure: float,
+        T: float,
+    ) -> np.ndarray:
+        r"""
+        Channel gas seen by the electrode in each element [mol/m^3].
+
+        The channel state holds the outlet-face concentration of each element
+        (upwind convection, Cell.channel_gas_balance); the electrode sees the mean of
+        the inlet and outlet faces, which makes the coupling second-order accurate.
+
+        Parameters
+        ----------
+        concentrations : np.ndarray
+            Channel concentrations [mol/m^3], shaped (n_s, n_x).
+        inlet_flows : np.ndarray
+            Inlet species molar flows [mol/s].
+        pressure : float
+            Channel pressure [Pa].
+        T : float
+            Temperature [K].
+
+        Returns
+        -------
+        np.ndarray
+            Element-mean concentrations [mol/m^3], shaped (n_s, n_x).
+
+        Notes
+        -----
+        .. math:: \bar{c}_i = \tfrac{1}{2}\left(c_{i-1} + c_i\right), \quad c_{-1} = c_{in}
+
+        """
+        inlet_flows = np.asarray(inlet_flows, dtype=float)
+        inlet = inlet_flows / inlet_flows.sum() * pressure / (R * T)
+        upstream = np.concatenate((inlet[:, None], concentrations[:, :-1]), axis=1)
+        return 0.5 * (upstream + concentrations)
 
     def channel_gas_balance(
         self,

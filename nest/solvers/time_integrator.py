@@ -11,7 +11,7 @@ import numpy as np
 import scipy.integrate
 
 from nest.solvers.abstract import NestResult, Solver
-from nest.solvers.steadystate import SteadyStateResult, SteadyStateSolve
+from nest.solvers.steadystate import SteadyStateResult, SteadyStateSolver
 
 if TYPE_CHECKING:
     from nest.boundary import BoundaryData
@@ -186,8 +186,8 @@ class AsymptoticSolver(TimeSolver):
 
     Parameters
     ----------
-    steady_solver : SteadyStateSolve, optional
-        Solver for the steady state at each time; defaults to SteadyStateSolve().
+    steady_solver : SteadyStateSolver, optional
+        Solver for the steady state at each time; defaults to SteadyStateSolver().
     method : str, optional
         Integration method for scipy.integrate.solve_ivp. Default is "RK23", as in
         Cell.solve_for_time.
@@ -204,14 +204,14 @@ class AsymptoticSolver(TimeSolver):
 
     def __init__(
         self,
-        steady_solver: SteadyStateSolve | None = None,
+        steady_solver: SteadyStateSolver | None = None,
         method: str = "RK23",
         rtol: float = 1e-3,
         atol: float | np.ndarray = 1e-6,
     ):
         super().__init__(method=method, rtol=rtol, atol=atol)
         self.steady_solver = (
-            SteadyStateSolve() if steady_solver is None else steady_solver
+            SteadyStateSolver() if steady_solver is None else steady_solver
         )
         self._state: CellState | None = (
             None  # last steady state, to warm-start the next

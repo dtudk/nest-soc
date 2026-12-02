@@ -45,7 +45,7 @@ class SteadyStateResult(NestResult):
     iterations: int
 
 
-class SteadyStateSolve(Solver):
+class SteadyStateSolver(Solver):
     """
     Newton solver for the steady state of a cell, where all state derivatives are zero.
 
