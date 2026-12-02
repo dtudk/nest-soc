@@ -99,7 +99,7 @@ class SteadyStateSolver(Solver):
         mode : str, optional
             "voltage" (default) or "current".
         initial_state : CellState, optional
-            Starting guess; defaults to initial_state(boundary).
+            Starting guess; defaults to initial_state(cell, boundary, boundary.j).
         degradation : np.ndarray, optional
             Degradation material variables y (layout of Cell.degradation_by_layer);
             None (default) for no degradation.
@@ -114,7 +114,7 @@ class SteadyStateSolver(Solver):
             raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
         T = float(boundary.T)
         template = (
-            self.initial_state(cell, boundary)
+            self.initial_state(cell, boundary, current_density=float(boundary.j))
             if initial_state is None
             else initial_state
         )
@@ -165,9 +165,18 @@ class SteadyStateSolver(Solver):
             iterations=iterations,
         )
 
-    def initial_state(self, cell: Cell, boundary: BoundaryData) -> CellState:
+    def initial_state(
+        self, cell: Cell, boundary: BoundaryData, current_density: float = 0.0
+    ) -> CellState:
         r"""
-        Starting guess: inlet gas everywhere and zero activation overpotentials.
+        Starting guess: channel gas converted at a uniform current density, the same
+        gas across each electrode and support, and zero activation overpotentials.
+
+        With current_density = 0 (default) this is the inlet gas everywhere, the open
+        circuit state. solve passes boundary.j: with fast kinetics (large gamma) the
+        electrode potentials must follow the local Nernst voltage, and starting from
+        the inlet gas the Newton iteration stalls (e.g. Activity 2 in
+        2_degradation_steady_state.ipynb at 75% fuel utilisation).
 
         Parameters
         ----------
@@ -175,6 +184,9 @@ class SteadyStateSolver(Solver):
             Cell model for state extraction
         boundary : BoundaryData
             Temperature [K], channel pressures [Pa], and inlet molar flows [mol/s].
+        current_density : float, optional
+            Guessed mean current density [A/m^2]; positive in fuel-cell operation.
+            Default is 0 (open circuit).
 
         Returns
         -------
@@ -183,47 +195,59 @@ class SteadyStateSolver(Solver):
 
         Notes
         -----
-        .. math:: c_i = \frac{n_i}{\sum_j n_j} \frac{P}{R T}
+        .. math:: n_i(x) = n_{i,in} + \frac{\nu_i\, j A}{n_e F} \frac{x}{L}
 
         """
-        cell = cell
         T = float(boundary.T)
         n_x = cell.elements
         n_zf, n_za = cell.electrode_fuel.elements, cell.electrode_air.elements
         n_zs = cell.grid.n_zs if cell.fuel_support is not None else 0
+        # Fraction of the active area upstream of each element's outlet face
+        x_faces = np.arange(1, n_x + 1) / n_x
 
-        def inlet_concentrations(flows, pressure):
+        def channel_concentrations(flows, kinetic, pressure):
+            # Faraday's law at a uniform current density, shaped (n_s, n_x)
             flows = np.asarray(flows, dtype=float)
-            return flows / flows.sum() * pressure / (R * T)
+            nu = np.zeros(flows.size)
+            nu[: np.size(kinetic.nu)] = kinetic.nu
+            converted = current_density * cell.area / (kinetic.n_e * F)
+            local = flows[:, None] + np.outer(nu, converted * x_faces)
+            # Keep every species present, also beyond full utilisation
+            local = np.maximum(local, 1e-6 * flows.sum())
+            return local / local.sum(axis=0) * pressure / (R * T)
 
-        c_f = inlet_concentrations(boundary.n_fuel, boundary.fuel_pressure)
-        c_a = inlet_concentrations(boundary.n_air, boundary.air_pressure)
+        c_cf = channel_concentrations(
+            boundary.n_fuel, cell.electrode_fuel.kinetic, boundary.fuel_pressure
+        )
+        c_ca = channel_concentrations(
+            boundary.n_air, cell.electrode_air.kinetic, boundary.air_pressure
+        )
+        # Gas seen by the electrodes, the same across each layer
+        c_f = cell.channel_electrode_concentrations(
+            c_cf, boundary.n_fuel, boundary.fuel_pressure, T
+        )
+        c_a = cell.channel_electrode_concentrations(
+            c_ca, boundary.n_air, boundary.air_pressure, T
+        )
 
-        def fill(c, *shape):
-            return np.broadcast_to(
-                c.reshape((-1,) + (1,) * len(shape)), (c.size, *shape)
-            ).copy()
+        def across(c, n_z):
+            return np.repeat(c[:, None, :], n_z, axis=1)
 
-        c_pf, c_pa = fill(c_f, n_zf, n_x), fill(c_a, n_za, n_x)
         # Potentials on the potential grid (one node for an infinite ionic conductivity)
         n_pf = cell.electrode_fuel.potential_elements
         n_pa = cell.electrode_air.potential_elements
         return CellState(
-            fuel_channel_concentrations=fill(c_f, n_x),
-            fuel_pore_concentrations=c_pf,
+            fuel_channel_concentrations=c_cf,
+            fuel_pore_concentrations=across(c_f, n_zf),
             fuel_electrode_potentials=np.asarray(
-                cell.electrode_fuel.kinetic.V_nernst_half(
-                    T, R * T * fill(c_f, n_pf, n_x)
-                )
+                cell.electrode_fuel.kinetic.V_nernst_half(T, R * T * across(c_f, n_pf))
             ),
             air_electrode_potentials=-np.asarray(
-                cell.electrode_air.kinetic.V_nernst_half(
-                    T, R * T * fill(c_a, n_pa, n_x)
-                )
+                cell.electrode_air.kinetic.V_nernst_half(T, R * T * across(c_a, n_pa))
             ),
-            air_pore_concentrations=c_pa,
-            air_channel_concentrations=fill(c_a, n_x),
-            support_pore_concentrations=fill(c_f, n_zs, n_x),
+            air_pore_concentrations=across(c_a, n_za),
+            air_channel_concentrations=c_ca,
+            support_pore_concentrations=across(c_f, n_zs),
         )
 
     def _current_density(

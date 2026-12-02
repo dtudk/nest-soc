@@ -120,7 +120,7 @@ def durability_test():
 
     # Solve ODE problem
     start_time = process_time()
-    solution = cellModel.solve_for_time(conditions, "current", 5000)    # ty: ignore[deprecated]
+    solution = cellModel.solve_for_time(conditions, "current", 5000)  # ty: ignore[deprecated]
     print(f"Computation time : {process_time() - start_time} seconds")
 
     """
@@ -210,7 +210,7 @@ def durability_test():
     eta_ohm = np.zeros(len(y_matrix))
     ocv = np.zeros(len(y_matrix))
     for i, y in enumerate(y_matrix):
-        steady_solution = cellModel.solve_time_step(y, conditions, "current") # ty: ignore[deprecated]
+        steady_solution = cellModel.solve_time_step(y, conditions, "current")  # ty: ignore[deprecated]
         eta_fuel[i] = np.sum(steady_solution[8]) / cellModel.elements
         eta_air[i] = np.sum(steady_solution[9]) / cellModel.elements
         eta_ohm[i] = np.sum(steady_solution[10:]) / cellModel.elements
