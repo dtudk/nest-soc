@@ -25,13 +25,21 @@ class TimeResult(NestResult):
 
     Parameters
     ----------
+    voltage : np.ndarray
+        Cell voltage at the output times [V], shaped (n_t,).
+    current_density : np.ndarray
+        Local current density at the output times [A/m^2], shaped (n_t, n_x).
+    cell_state : CellState
+        Cell state at the last output time.
     time : np.ndarray
-        Output times [s], shaped (n_t,).
+        Output times, shaped (n_t,) ([s], or [h] for AsymptoticSolver).
     solution : np.ndarray
         State vectors at the output times, shaped (n_t, n_y).
 
     """
 
+    voltage: np.ndarray
+    current_density: np.ndarray
     time: np.ndarray
     solution: np.ndarray
 

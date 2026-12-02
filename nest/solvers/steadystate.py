@@ -25,12 +25,11 @@ class SteadyStateResult(NestResult):
 
     Parameters
     ----------
-    time : float
-        Always 0 for a steady state [s].
     voltage : float
         Cell voltage, air minus fuel [V].
     current_density : np.ndarray
-        Local current density along the channel [A/m^2]; positive in fuel-cell operation.
+        Local current density along the channel [A/m^2], shaped (n_x,); positive in
+        fuel-cell operation.
     cell_state : CellState
         Steady cell state.
     residual : float
@@ -40,6 +39,8 @@ class SteadyStateResult(NestResult):
 
     """
 
+    voltage: float
+    current_density: np.ndarray
     residual: float
     iterations: int
 
@@ -145,7 +146,12 @@ class SteadyStateSolve(Solver):
         sizes = [field.size for field in template.unpack_states()]
         positive = np.repeat([False, False, True, True, True, True, True], sizes)
         if mode == "current":
-            z = np.append(z, self._open_circuit_voltage(template) / _VOLTAGE_SCALE)
+            # Voltage that gives the target mean current for the starting state: a
+            # converged warm start then needs no iterations
+            voltage_guess = self._voltage_for_current(
+                cell, template, boundary.j, T, degradation
+            )
+            z = np.append(z, voltage_guess / _VOLTAGE_SCALE)
             positive = np.append(positive, False)
 
         z, max_residual, iterations = self._newton(residual, z, positive)
@@ -253,6 +259,31 @@ class SteadyStateSolve(Solver):
         """
         psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
         return float(np.mean(psi_a[0] - psi_f[-1]))
+
+    @staticmethod
+    def _voltage_for_current(
+        cell: Cell,
+        state: CellState,
+        current_density: float,
+        T: float,
+        degradation: np.ndarray | None = None,
+    ) -> float:
+        r"""
+        Voltage at which the state carries the given mean current density [V].
+
+        Returns
+        -------
+        float
+            Voltage [V].
+
+        Notes
+        -----
+        .. math:: V = \overline{\psi_a^{(0)} - \psi_f^{(-1)} - j R}
+
+        """
+        psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
+        resistance = cell.resistance(T, degradation)
+        return float(np.mean(psi_a[0] - psi_f[-1] - current_density * resistance))
 
     def _scales(
         self, cell: Cell, boundary: BoundaryData, template: CellState
