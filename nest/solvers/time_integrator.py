@@ -66,7 +66,7 @@ class TimeSolver(Solver):
         self.atol = atol
 
     @abstractmethod
-    def solve(self, time: np.ndarray, cell: Cell, boundary: BoundaryData) -> TimeResult:
+    def solve(self, cell: Cell, boundary: BoundaryData, time: np.ndarray) -> TimeResult:
         """
         Solve the given problem and return the results.
 
@@ -211,9 +211,9 @@ class AsymptoticSolver(TimeSolver):
 
     def solve(
         self,
-        time: np.ndarray,
         cell: Cell,
         boundary: BoundaryData,
+        time: np.ndarray,
         mode: str = "current",
         initial_state: CellState | None = None,
         options: dict | None = None,

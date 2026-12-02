@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import numpy as np
@@ -20,8 +20,21 @@ class NestResult:
 
 
 class Solver(ABC):
+    """
+    Abstract solver for the cell model.
+
+    Notes
+    -----
+    Every solver takes the cell and its boundary first; each solver may add its own
+    arguments after them (e.g. SteadyStateSolve.solve(cell, boundary, mode) and
+    TimeSolver.solve(cell, boundary, time)).
+
+    """
+
     @abstractmethod
-    def solve(self, cell: Cell, boundary: BoundaryData) -> NestResult:
+    def solve(
+        self, cell: Cell, boundary: BoundaryData, *args: Any, **kwargs: Any
+    ) -> NestResult:
         """
         Solve the given problem and return the results.
 
@@ -29,8 +42,10 @@ class Solver(ABC):
         ----------
         cell : Cell
             The cell model to be solved upon.
-        boundary : Boundary
-            The boundar to be solved.
+        boundary : BoundaryData
+            The boundary conditions to be solved.
+        *args, **kwargs
+            Solver-specific arguments.
 
         Returns
         -------
