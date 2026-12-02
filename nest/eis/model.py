@@ -120,6 +120,16 @@ class Model:
         self.fuel_pressure = boundary.fuel_pressure
         self.air_pressure = boundary.air_pressure
 
+        for name, electrode in (("fuel", fuel), ("air", air)):
+            if electrode.capacitance_volumetric is None:
+                raise ValueError(
+                    f"EIS model requires capacitance_volumetric on the {name} electrode"
+                )
+            if np.isinf(electrode.conductivity.sigma0):
+                raise ValueError(
+                    f"EIS model requires a finite ionic conductivity on the {name} electrode"
+                )
+
         self.sigma_f = float(fuel.conductivity.sigma(self.T))
         self.sigma_a = float(air.conductivity.sigma(self.T))
 

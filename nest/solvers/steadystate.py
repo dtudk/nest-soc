@@ -50,8 +50,6 @@ class SteadyStateSolve(Solver):
 
     Parameters
     ----------
-    cell : Cell
-        Cell geometry and materials; fuel_channel and air_channel are required.
     tol : float, optional
         Largest allowed scaled residual [A/m^2]. Default is 1e-6.
     xtol : float, optional
@@ -65,6 +63,12 @@ class SteadyStateSolve(Solver):
     -----
     Each residual is scaled to a current density [A/m^2], so one tolerance covers
     the charge, pore-gas, and channel-gas balances.
+
+    Special case: for an electrode with infinite ionic conductivity
+    (Conductivity(sigma0=np.inf)), the solver uses one potential unknown per element
+    instead of one per node across the electrode (Layer.potential_elements). This
+    removes the stiff ionic coupling between nodes, which a finite but very large
+    conductivity causes, and lets the finite-difference Newton converge robustly.
 
     """
 
@@ -195,14 +199,21 @@ class SteadyStateSolve(Solver):
             ).copy()
 
         c_pf, c_pa = fill(c_f, n_zf, n_x), fill(c_a, n_za, n_x)
+        # Potentials on the potential grid (one node for an infinite ionic conductivity)
+        n_pf = cell.electrode_fuel.potential_elements
+        n_pa = cell.electrode_air.potential_elements
         return CellState(
             fuel_channel_concentrations=fill(c_f, n_x),
             fuel_pore_concentrations=c_pf,
             fuel_electrode_potentials=np.asarray(
-                cell.electrode_fuel.kinetic.V_nernst_half(T, R * T * c_pf)
+                cell.electrode_fuel.kinetic.V_nernst_half(
+                    T, R * T * fill(c_f, n_pf, n_x)
+                )
             ),
             air_electrode_potentials=-np.asarray(
-                cell.electrode_air.kinetic.V_nernst_half(T, R * T * c_pa)
+                cell.electrode_air.kinetic.V_nernst_half(
+                    T, R * T * fill(c_a, n_pa, n_x)
+                )
             ),
             air_pore_concentrations=c_pa,
             air_channel_concentrations=fill(c_a, n_x),
@@ -261,8 +272,12 @@ class SteadyStateSolve(Solver):
         fuel, air, support = cell.electrode_fuel, cell.electrode_air, cell.fuel_support
         if cell.fuel_channel is None or cell.air_channel is None:
             raise ValueError("Steady solver requires fuel_channel and air_channel")
-        if fuel.capacitance_volumetric is None or air.capacitance_volumetric is None:
-            raise ValueError("Steady solver requires electrode capacitance_volumetric")
+
+        def charge_scale(electrode):
+            # C_vol * potential node thickness; the capacitance cancels in the steady state,
+            # and charge_balance uses 1 F/m^3 when it is not given
+            capacitance = electrode.capacitance_volumetric or 1.0
+            return capacitance * electrode.delta / electrode.potential_elements
 
         dz_f, dz_a = fuel.delta / fuel.elements, air.delta / air.elements
         c_ref_f = boundary.fuel_pressure / (R * T)
@@ -290,8 +305,8 @@ class SteadyStateSolve(Solver):
             c_ref_f,
         )
         residual_scales = (
-            fuel.capacitance_volumetric * dz_f,
-            air.capacitance_volumetric * dz_a,
+            charge_scale(fuel),
+            charge_scale(air),
             F * fuel.porous_transport().epsilon * dz_f,
             F * air.porous_transport().epsilon * dz_a,
             channel_scale(cell.fuel_channel),

@@ -113,9 +113,16 @@ class Layer:
         number of elements for spatial discretization of layer
     tpb_density : float, optional
         Triple-phase-boundary length per electrode volume [m^-2].
-        for volumetric Faradaic current with TPB-based kinetics.
+        for volumetric Faradaic current with TPB-based kinetics. Without it, area-based
+        kinetics (gamma) are spread evenly over the layer thickness.
     capacitance_volumetric : float, optional
-        Volumetric double-layer capacitance [F/m^3].
+        Volumetric double-layer capacitance [F/m^3]. Without it, the charge balance
+        uses 1 F/m^3, which cancels in the steady state; transient models need a value.
+
+    Notes
+    -----
+    The default conductivity is infinite (no ionic loss, as in the lumped model); the
+    resolved model then uses one potential node across the layer (potential_elements).
 
     """
 
@@ -138,6 +145,28 @@ class Layer:
         self.elements = elements
         self.tpb_density = tpb_density
         self.capacitance_volumetric = capacitance_volumetric
+
+    @property
+    def potential_elements(self) -> int:
+        """
+        Number of potential nodes across the layer in the resolved cell model.
+
+        Returns
+        -------
+        int
+            1 for an infinite ionic conductivity (uniform potential across the layer),
+            otherwise elements.
+
+        Notes
+        -----
+        Special case: an infinite ionic conductivity (Conductivity(sigma0=np.inf), the
+        default) means no ionic potential gradient across the layer, as in the lumped
+        model. The potential is then one node per element along the channel, while the
+        gas stays resolved over elements nodes; this removes the stiff ionic coupling
+        between nodes and most potential unknowns, so the steady solver converges faster.
+
+        """
+        return 1 if np.isinf(self.conductivity.sigma0) else self.elements
 
     def porous_transport(self) -> PorousTransport:
         """
@@ -162,8 +191,12 @@ class Layer:
         return self.transport
 
     def i_F_vol(self, V, T, Ps, pol_deg=None):
-        """
-        Volumetric Faradaic current [A/m^3] for TPB-based Butler-Volmer kinetics.
+        r"""
+        Volumetric Faradaic current [A/m^3] for Butler-Volmer kinetics.
+
+        TPB-based kinetics (exchange_current_prefactor) use tpb_density; area-based
+        kinetics (gamma) spread the area current evenly over the layer thickness, which
+        keeps the total exchange current of the lumped model.
 
         Parameters
         ----------
@@ -183,17 +216,27 @@ class Layer:
         float or numpy.ndarray
             Volumetric Faradaic current [A/m^3]
 
+        Notes
+        -----
+        .. math:: i_F = L_{TPB}\, j_{TPB}(\eta) \quad \text{or} \quad i_F = j(\eta)/\delta
+
         """
-        if getattr(self.kinetic, "exchange_current_prefactor", None) is None:
-            raise ValueError("i_F_vol requires TPB-based kinetics")
         if not isinstance(self.kinetic, ButlerVolmer):
             raise TypeError("i_F_vol requires a ButlerVolmer kinetic model")
-        if self.tpb_density is None:
-            raise ValueError("i_F_vol requires tpb_density")
+        tpb_based = (
+            getattr(self.kinetic, "exchange_current_prefactor", None) is not None
+        )
+        if tpb_based and self.tpb_density is None:
+            raise ValueError(
+                "TPB-based kinetics (exchange_current_prefactor) need tpb_density"
+            )
         j_0 = self.kinetic.j_0(T, Ps)
         if pol_deg is not None and self.degradation.pol_active:
             j_0 = j_0 * _elementwise(self.degradation.pol_deg, pol_deg)
-        return self.tpb_density * self.kinetic.j(V, T, j_0)
+        if self.tpb_density is not None and tpb_based:
+            return self.tpb_density * self.kinetic.j(V, T, j_0)
+        # Area-based kinetics (gamma): the area current, spread evenly over the thickness
+        return self.kinetic.j(V, T, j_0) / self.delta
 
     def V_ohm(self, j: float, T: float, **kwargs) -> float:
         """
@@ -272,7 +315,9 @@ class Layer:
         Parameters
         ----------
         potential : numpy.ndarray
-            Electronic-minus-ionic potential [V], shaped (n_z, n_x).
+            Electronic-minus-ionic potential [V], shaped (n_p, n_x); n_p may be smaller
+            than the gas nodes n_z (e.g. 1 for an infinite ionic conductivity), each
+            potential node then covering n_z / n_p gas nodes.
         concentrations : numpy.ndarray
             Species concentrations [mol/m^3], shaped (n_s, n_z, n_x).
         T : float
@@ -287,7 +332,7 @@ class Layer:
         Returns
         -------
         potential_rate : numpy.ndarray
-            Potential derivatives [V/s], shaped (n_z, n_x).
+            Potential derivatives [V/s], shaped (n_p, n_x).
         species_source : numpy.ndarray
             Faradaic species source [mol/(m^3 s)], shaped (n_s, n_z, n_x).
 
@@ -296,22 +341,34 @@ class Layer:
         .. math:: C_{vol} \frac{d\psi}{dt} = \frac{dj_{ion}}{dz} - i_F
 
         """
-        if self.capacitance_volumetric is None:
-            raise ValueError("charge_balance requires capacitance_volumetric")
-        spacing = self.delta / potential.shape[0]
+        capacitance = (
+            1.0 if self.capacitance_volumetric is None else self.capacitance_volumetric
+        )
+        n_p, n_z = potential.shape[0], concentrations.shape[1]
+        if n_z % n_p:
+            raise ValueError(
+                f"{n_z} gas nodes cannot be split over {n_p} potential nodes"
+            )
+        spacing = self.delta / n_p
         pressures = R * T * concentrations
 
-        overpotential = potential - sign * self.kinetic.V_nernst_half(T, pressures)
+        # Each potential node sets the potential of the gas nodes it covers
+        potential_gas = np.repeat(potential, n_z // n_p, axis=0)
+        overpotential = potential_gas - sign * self.kinetic.V_nernst_half(T, pressures)
         reaction_current = self.i_F_vol(overpotential, T, pressures, pol_deg=pol_deg)
+        reaction_per_node = reaction_current.reshape(
+            (n_p, n_z // n_p) + reaction_current.shape[1:]
+        ).mean(axis=1)
 
-        ionic_current = np.empty((potential.shape[0] + 1,) + potential.shape[1:])
+        ionic_current = np.empty((n_p + 1,) + potential.shape[1:])
         ionic_current[0], ionic_current[-1] = start_current, end_current
-        ionic_current[1:-1] = (
-            self.conductivity.sigma(T) * np.diff(potential, axis=0) / spacing
-        )
+        if n_p > 1:
+            ionic_current[1:-1] = (
+                self.conductivity.sigma(T) * np.diff(potential, axis=0) / spacing
+            )
         potential_rate = (
-            np.diff(ionic_current, axis=0) / spacing - reaction_current
-        ) / self.capacitance_volumetric
+            np.diff(ionic_current, axis=0) / spacing - reaction_per_node
+        ) / capacitance
         species_source = np.moveaxis(
             self.kinetic.mol_flux(reaction_current[..., None]), -1, 0
         )

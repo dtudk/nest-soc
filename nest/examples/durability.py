@@ -120,13 +120,13 @@ def durability_test():
 
     # Solve ODE problem
     start_time = process_time()
-    solution = cellModel.solve_for_time(conditions, "current", 5000)
+    solution = cellModel.solve_for_time(conditions, "current", 5000)    # ty: ignore[deprecated]
     print(f"Computation time : {process_time() - start_time} seconds")
 
     """
-    
+
     fig, (ax1,ax2,ax3) = plt.subplots(1,3, figsize=(6.4*3,4.8))
-    
+
     r_pol_fuel = np.zeros((len(solution.t),cellModel.elements))
     r_pol_air = np.zeros((len(solution.t),cellModel.elements))
     r_ohm = np.zeros((len(solution.t),cellModel.elements))
@@ -138,7 +138,7 @@ def durability_test():
 
     M_o = 15.9994   # g/mol
     M_Cr = 51.9961  # g/mol
-    
+
     C_breakaway = 369.01 * (conditions.T**(-1.205)) * 100
     h_IC = 3e-4#2.5e-3
     L_cell = 4e-2
@@ -154,7 +154,7 @@ def durability_test():
             r_pol_fuel[t][i] = Ni_YSZ.degradation.pol_deg(solution.y[i*2][t])/r_pol_fuel_0
             r_pol_air[t][i] = solution.y[1+i*2][t]
             r_ohm[t][i] = 1-solution.y[2*cellModel.elements+i][t]/h_max
-    
+
     for t in range(len(solution.t)):
         if solution.t[t] > 0 and solution.t[t] < 1:
             pass
@@ -210,7 +210,7 @@ def durability_test():
     eta_ohm = np.zeros(len(y_matrix))
     ocv = np.zeros(len(y_matrix))
     for i, y in enumerate(y_matrix):
-        steady_solution = cellModel.solve_time_step(y, conditions, "current")
+        steady_solution = cellModel.solve_time_step(y, conditions, "current") # ty: ignore[deprecated]
         eta_fuel[i] = np.sum(steady_solution[8]) / cellModel.elements
         eta_air[i] = np.sum(steady_solution[9]) / cellModel.elements
         eta_ohm[i] = np.sum(steady_solution[10:]) / cellModel.elements

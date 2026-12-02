@@ -96,7 +96,7 @@ def iv_curve():
     start_time = process_time()
     for i, V in enumerate(voltages):
         conditions.V = V
-        solutions = DTU_cell.solve_for_voltage(conditions)
+        solutions = DTU_cell.solve_for_voltage(conditions)  # ty: ignore[deprecated]
         currents[i] = np.sum(solutions[1]) / DTU_cell.elements
     print(f"Computation time : {process_time() - start_time} seconds")
 

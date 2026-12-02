@@ -2,52 +2,22 @@
 Module providing classes and functions for creating the differential equation problem.
 """
 
-import functools
 import sys
-import warnings
 from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import newton
 from scipy.integrate import solve_ivp
 from abc import ABC, abstractmethod
 
+if sys.version_info >= (3, 13):
+    from warnings import deprecated  # PEP 702
+else:
+    from typing_extensions import deprecated
+
 from nest.constants import R
 from nest.layers import Layer, interface_flux
 from nest.boundary import BoundaryData
 from nest.properties import Mixture
-
-
-def _deprecated(replacement: str):
-    """
-    Mark a legacy lumped-solver method as deprecated.
-
-    Parameters
-    ----------
-    replacement : str
-        What to use instead, shown in the warning.
-
-    Returns
-    -------
-    Callable
-        Decorator that issues a DeprecationWarning on each call.
-
-    """
-
-    def decorator(method):
-        @functools.wraps(method)
-        def wrapper(*args, **kwargs):
-            # Warn only for calls from outside this module, not the legacy methods calling each other
-            if sys._getframe(1).f_globals.get("__name__") != __name__:
-                warnings.warn(
-                    f"Cell.{method.__name__} (lumped solver) is deprecated; use {replacement} instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
-            return method(*args, **kwargs)
-
-        return wrapper
-
-    return decorator
 
 
 @dataclass(frozen=True)
@@ -290,19 +260,43 @@ class CellState:
 
 @dataclass
 class Grid:
+    """
+    Grid sizes of the resolved cell model.
+
+    Parameters
+    ----------
+    n_zf, n_za : int
+        Gas nodes across the fuel and air electrodes.
+    n_x : int
+        Elements along the channels.
+    n_zs : int
+        Gas nodes across the fuel support (0 without support).
+    n_pf, n_pa : int, optional
+        Potential nodes across the fuel and air electrodes; default n_zf and n_za
+        (1 for an infinite ionic conductivity, see Layer.potential_elements).
+
+    """
+
     n_zf: int
     n_za: int
     n_x: int
     n_zs: int
+    n_pf: int | None = None
+    n_pa: int | None = None
+
+    def __post_init__(self):
+        self.n_pf = self.n_zf if self.n_pf is None else self.n_pf
+        self.n_pa = self.n_za if self.n_pa is None else self.n_pa
 
     def unpack(self) -> tuple[int, ...]:
         return (self.n_zf, self.n_za, self.n_x)
 
     def state_shapes(self, fuel_species: int, air_species: int) -> tuple[int, ...]:
-        psi_f_n = self.n_x * self.n_zf
-        psi_a_n = self.n_x * self.n_za
-        c_pf_n = psi_f_n * fuel_species
-        c_pa_n = psi_a_n * air_species
+        assert self.n_pf is not None and self.n_pa is not None
+        psi_f_n = self.n_x * self.n_pf
+        psi_a_n = self.n_x * self.n_pa
+        c_pf_n = self.n_x * self.n_zf * fuel_species
+        c_pa_n = self.n_x * self.n_za * air_species
         c_cf_n = self.n_x * fuel_species
         c_ca_n = self.n_x * air_species
         c_ps_n = self.n_x * self.n_zs * fuel_species
@@ -342,6 +336,15 @@ class Cell:
         balance: the heat released in each element, j*A*(V - V_thermoneutral),
         heats the fuel and air flows. If False (default), the cell is isothermal.
 
+    Notes
+    -----
+    The resolved model handles the special case of an infinite ionic conductivity in
+    an electrode (Conductivity(sigma0=np.inf), the default, as in the lumped model):
+    the electrode potential is then uniform across the thickness, with one node per
+    element (Layer.potential_elements), while the gas in the pores stays resolved.
+    Area-based kinetics (gamma) without tpb_density are spread evenly over the
+    thickness, so electrodes defined as for the lumped model can be used directly.
+
     """
 
     def __init__(
@@ -370,14 +373,24 @@ class Cell:
         self.fuel_support = fuel_support
         self.energy_balance = energy_balance
 
-        self._init_grid()
+    @property
+    def grid(self) -> Grid:
+        """
+        Grid sizes of the resolved model, from the current layers.
 
-    def _init_grid(self):
-        self.grid = Grid(
+        Returns
+        -------
+        Grid
+            Gas and potential nodes across the layers and elements along the channels.
+
+        """
+        return Grid(
             self.electrode_fuel.elements,
             self.electrode_air.elements,
             self.elements,
             0 if self.fuel_support is None else self.fuel_support.elements,
+            n_pf=self.electrode_fuel.potential_elements,
+            n_pa=self.electrode_air.potential_elements,
         )
 
     def V_nernst(self, T: float, Ps_fuel: np.ndarray, Ps_air: np.ndarray) -> float:
@@ -428,14 +441,16 @@ class Cell:
         """
         fuel_species = len(self.electrode_fuel.kinetic.gas)
         air_species = len(self.electrode_air.kinetic.gas)
-        psi_f_n = self.grid.state_shapes(fuel_species, air_species)[0]
-        state_len = self.grid.state_len(fuel_species, air_species)
-        n_x, n_zf = self.grid.n_x, self.grid.n_zf
+        grid = self.grid
+        psi_f_n = grid.state_shapes(fuel_species, air_species)[0]
+        state_len = grid.state_len(fuel_species, air_species)
+        n_x, n_pf = grid.n_x, grid.n_pf
+        assert n_pf is not None
         conductance = 1 / float(self.resistance(temperature))
 
         x = np.arange(n_x)
         c = np.zeros((n_x, state_len))
-        c[x, (n_zf - 1) * n_x + x] = -conductance  # psi_f[-1]: last fuel row
+        c[x, (n_pf - 1) * n_x + x] = -conductance  # psi_f[-1]: last fuel row
         c[x, psi_f_n + x] = conductance  # psi_a[0]: first air row
         return c, -conductance
 
@@ -1193,7 +1208,10 @@ class Cell:
         )
 
     # New solver: SteadyStateSolve().solve(cell, boundary, "voltage").
-    @_deprecated('SteadyStateSolve().solve(cell, boundary, "voltage")')
+    @deprecated(
+        "Cell.solve_for_voltage (lumped solver) is deprecated; use "
+        'SteadyStateSolve().solve(cell, boundary, "voltage") instead.'
+    )
     def solve_for_voltage(self, boundary: BoundaryData, **kwargs) -> np.ndarray:
         """
         Wrapper to solve finite-element description of cell area
@@ -1250,7 +1268,10 @@ class Cell:
         return solutions
 
     # New solver: SteadyStateSolve().solve(cell, boundary, "current").
-    @_deprecated('SteadyStateSolve().solve(cell, boundary, "current")')
+    @deprecated(
+        "Cell.solve_for_current (lumped solver) is deprecated; use "
+        'SteadyStateSolve().solve(cell, boundary, "current") instead.'
+    )
     def solve_for_current(self, boundary: BoundaryData, **kwargs) -> np.ndarray:
         """
         Wrapper to solve finite-element description of cell area
@@ -1274,14 +1295,17 @@ class Cell:
 
         def find_voltage(V, **kwargs):
             boundary.V = V
-            solution = self.solve_for_voltage(boundary, **kwargs)
+            solution = self.solve_for_voltage(boundary, **kwargs)  # ty: ignore[deprecated]
             return boundary.j - np.sum(solution[1]) / self.elements
 
         boundary.V = newton(lambda V: find_voltage(V, **kwargs), boundary.V, tol=5e-4)
-        return self.solve_for_voltage(boundary, **kwargs)
+        return self.solve_for_voltage(boundary, **kwargs)  # ty: ignore[deprecated]
 
-    # New solver: SteadyStateSolve.solve; the material variables y do not yet change the
-    #   resolved model (pol_deg/ohm_deg are not passed to Layer.charge_balance/asr).
+    # New solver: SteadyStateSolve().solve(cell, boundary, mode, degradation=y).
+    @deprecated(
+        "Cell.solve_time_step (lumped solver) is deprecated; use "
+        "SteadyStateSolve().solve(cell, boundary, mode, degradation=y) instead."
+    )
     def solve_time_step(
         self, y: np.ndarray, boundary: BoundaryData, mode: str
     ) -> np.ndarray:
@@ -1330,10 +1354,10 @@ class Cell:
         kwargs = {"pol_deg": pol_deg, "ohm_deg": ohm_deg}
 
         if mode == "voltage":
-            steady_solution = self.solve_for_voltage(boundary, **kwargs)
+            steady_solution = self.solve_for_voltage(boundary, **kwargs)  # ty: ignore[deprecated]
             boundary.j = np.sum(steady_solution[1]) / self.elements
         elif mode == "current":
-            steady_solution = self.solve_for_current(boundary, **kwargs)
+            steady_solution = self.solve_for_current(boundary, **kwargs)  # ty: ignore[deprecated]
             boundary.V = np.sum(steady_solution[0]) / self.elements
         else:
             raise ValueError("Undefined mode of operation")
@@ -1341,6 +1365,10 @@ class Cell:
         return steady_solution
 
     # New solver: Cell.degradation_rate(state, boundary, y, t) with a SteadyStateSolve state.
+    @deprecated(
+        "Cell.advance_time_step (lumped solver) is deprecated; use "
+        "Cell.degradation_rate(state, boundary, y, t) with a SteadyStateSolve state instead."
+    )
     def advance_time_step(
         self, t: np.ndarray, y: np.ndarray, boundary: BoundaryData, mode: str
     ) -> np.ndarray:
@@ -1384,7 +1412,7 @@ class Cell:
             boundary.j = 0.5E4
             boundary.T = 650+273.15
         """
-        steady_solution = self.solve_time_step(y, boundary, mode)
+        steady_solution = self.solve_time_step(y, boundary, mode)  # ty: ignore[deprecated]
         # 3. Calculate the rates for each segment and layer
         index = 4 + len(boundary.n_fuel) + len(boundary.n_air)
         for j in range(self.elements):
@@ -1461,9 +1489,11 @@ class Cell:
         # 4. Return it
         return np.concatenate((pol_deg_dt, ohm_deg_dt, power_dt))
 
-    # New solver: no time integrator yet; Cell.degradation_rate gives the same rates for a
-    #   resolved state, to integrate with scipy.integrate.solve_ivp.
-    @_deprecated("nest.solvers (transient solver not yet available)")
+    # New solver: AsymptoticSolver().solve(time, cell, boundary, mode) (nest.solvers.time_integrator).
+    @deprecated(
+        "Cell.solve_for_time (lumped solver) is deprecated; use "
+        "nest.solvers.time_integrator.AsymptoticSolver instead."
+    )
     def solve_for_time(
         self, boundary: BoundaryData, mode: str, t_max: int, events=None
     ):
@@ -1511,7 +1541,7 @@ class Cell:
         y0 = np.concatenate((pol_deg_0, ohm_deg_0, power_0))
         t_span = (0, t_max)
         return solve_ivp(
-            self.advance_time_step,
+            self.advance_time_step,  # ty: ignore[deprecated]
             t_span,
             y0,
             args=(boundary, mode),
