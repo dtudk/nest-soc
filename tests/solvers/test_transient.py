@@ -40,7 +40,7 @@ def test_boundary_constant_load():
 
 
 def test_boundary_interpolation():
-    time, V = [0.0, 1.0, 2.0], [0.8, 0.9, 0.7]
+    time, V = np.array([0.0, 1.0, 2.0]), np.array([0.8, 0.9, 0.7])
     linear = BoundaryData(V=V, time=time)
     previous = BoundaryData(V=V, time=time, interpolation="previous")
 
