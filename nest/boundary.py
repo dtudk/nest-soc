@@ -43,6 +43,16 @@ class BoundaryData:
         Fuel-side pressure [Pa]; defaults to P at initialization.
     air_pressure : float, optional
         Air-side pressure [Pa]; defaults to P at initialization.
+    time : numpy.ndarray, optional
+        Increasing times [s] at which an array V or j is given; None (default) for a
+        constant load.
+    interpolation : str, optional
+        "linear" (default) or "previous" (piecewise constant) between the time points.
+
+    Notes
+    -----
+    V and j may be floats (constant) or arrays shaped like time; V_at and j_at give
+    their value at any time, holding the end values outside the time range.
 
     """
 
@@ -66,17 +76,108 @@ class BoundaryData:
         P: float = 1e5,
         fuel_pressure: float | None = None,
         air_pressure: float | None = None,
+        time: np.ndarray | list | None = None,
+        interpolation: str = "linear",
     ):
         fuel_pressure = P if fuel_pressure is None else fuel_pressure
         air_pressure = P if air_pressure is None else air_pressure
+        if interpolation not in ("linear", "previous"):
+            raise ValueError(
+                f"interpolation must be 'linear' or 'previous', not {interpolation!r}"
+            )
+        if time is not None:
+            time = np.asarray(time, dtype=float)
+            if time.ndim != 1 or np.any(np.diff(time) <= 0):
+                raise ValueError("time must be one-dimensional and increasing")
+        for name, value in (("V", V), ("j", j)):
+            if np.ndim(value) == 0:
+                continue
+            if time is None:
+                raise ValueError(f"an array {name} requires time")
+            if np.shape(value) != time.shape:
+                raise ValueError(f"{name} must have the same shape as time")
         self.V = V
         self.j = j
+        self.time = time
+        self.interpolation = interpolation
         self.n_fuel = np.array(n_fuel)
         self.n_air = np.array(n_air)
         self.T = T
         self.P = P
         self.fuel_pressure = fuel_pressure
         self.air_pressure = air_pressure
+
+    def _value_at(self, value, t: float) -> float:
+        """
+        Value of a constant or time-dependent load at time t.
+
+        Returns
+        -------
+        float
+            The constant, or the value interpolated at t.
+
+        """
+        if np.ndim(value) == 0:
+            return float(value)
+        assert self.time is not None
+        value = np.asarray(value, dtype=float)
+        if self.interpolation == "linear":
+            return float(np.interp(t, self.time, value))
+        index = np.searchsorted(self.time, t, side="right") - 1
+        return float(value[max(index, 0)])
+
+    def V_at(self, t: float) -> float:
+        """
+        Voltage at time t [V].
+
+        Parameters
+        ----------
+        t : float
+            Time [s].
+
+        Returns
+        -------
+        float
+            Voltage [V].
+
+        """
+        return self._value_at(self.V, t)
+
+    def j_at(self, t: float) -> float:
+        """
+        Mean current density at time t [A/m^2].
+
+        Parameters
+        ----------
+        t : float
+            Time [s].
+
+        Returns
+        -------
+        float
+            Mean current density [A/m^2].
+
+        """
+        return self._value_at(self.j, t)
+
+    def breakpoints(self, t0: float, t1: float) -> np.ndarray:
+        """
+        Time points strictly between t0 and t1, where the load may jump or kink.
+
+        Parameters
+        ----------
+        t0, t1 : float
+            Start and end times [s].
+
+        Returns
+        -------
+        np.ndarray
+            Time points [s]; empty for a constant load.
+
+        """
+        if self.time is None:
+            return np.empty(0)
+        return self.time[(self.time > t0) & (self.time < t1)]
 
     def Ps_fuel(self) -> np.ndarray:
         """

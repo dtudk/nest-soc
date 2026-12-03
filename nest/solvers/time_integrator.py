@@ -172,7 +172,221 @@ class TimeSolver(Solver):
 
 
 class TransientSolver(TimeSolver):
-    pass
+    r"""
+    Transient solver for the resolved cell state at frozen degradation.
+
+    The load changes much faster than the materials degrade, so the degradation
+    material variables y are held constant and only the cell state (electrode
+    potentials and pore, channel, and support gas) is integrated in time [s], under
+    the voltage or current of the boundary (BoundaryData.V_at / j_at).
+
+    Parameters
+    ----------
+    steady_solver : SteadyStateSolver, optional
+        Solver for the default initial state and the scales; defaults to
+        SteadyStateSolver().
+    method : str, optional
+        Integration method for scipy.integrate.solve_ivp. Default is "BDF" (stiff).
+    rtol : float, optional
+        Relative tolerance. Default is 1e-6.
+    atol : float or np.ndarray, optional
+        Absolute tolerance on the scaled state (0.1 V for potentials, inlet total
+        concentration for gases). Default is 1e-9.
+
+    Notes
+    -----
+    .. math:: \frac{dx}{dt} = f\left(x, V(t); y\right)
+
+    """
+
+    def __init__(
+        self,
+        steady_solver: SteadyStateSolver | None = None,
+        method: str = "BDF",
+        rtol: float = 1e-6,
+        atol: float | np.ndarray = 1e-9,
+    ):
+        super().__init__(method=method, rtol=rtol, atol=atol)
+        self.steady_solver = (
+            SteadyStateSolver() if steady_solver is None else steady_solver
+        )
+
+    def solve(
+        self,
+        cell: Cell,
+        boundary: BoundaryData,
+        time: np.ndarray,
+        mode: str = "voltage",
+        initial_state: CellState | None = None,
+        degradation: np.ndarray | None = None,
+        options: dict | None = None,
+    ) -> TimeResult:
+        """
+        Integrate the cell state in time under the boundary load.
+
+        Parameters
+        ----------
+        cell : Cell
+            Cell model; both electrodes need capacitance_volumetric.
+        boundary : BoundaryData
+            Operating point; V_at(t) is held in "voltage" mode and j_at(t) (mean
+            current density [A/m^2]) in "current" mode.
+        time : np.ndarray
+            Output times [s], increasing.
+        mode : str, optional
+            "voltage" (default) or "current".
+        initial_state : CellState, optional
+            State at time[0]; defaults to the steady state at the load at time[0].
+        degradation : np.ndarray, optional
+            Frozen degradation material variables y (layout of
+            Cell.degradation_by_layer); None (default) for no degradation.
+        options : dict, optional
+            Extra keyword arguments for scipy.integrate.solve_ivp (e.g. max_step).
+
+        Returns
+        -------
+        TimeResult
+            time [s]; solution: cell states at the output times, shaped (n_t, n_y),
+            in CellState.to_vector layout; voltage [V], shaped (n_t,);
+            current_density [A/m^2], shaped (n_t, n_x); cell_state: state at the
+            last output time.
+
+        """
+        if mode not in ("voltage", "current"):
+            raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
+        for electrode in (cell.electrode_fuel, cell.electrode_air):
+            if electrode.capacitance_volumetric is None:
+                raise ValueError(
+                    "TransientSolver requires capacitance_volumetric on both electrodes"
+                )
+        time = np.asarray(time, dtype=float)
+        t0, t1 = float(time[0]), float(time[-1])
+
+        if initial_state is None:
+            operating_point = copy.copy(boundary)
+            operating_point.V = boundary.V_at(t0)
+            operating_point.j = boundary.j_at(t0)
+            initial_state = self.steady_solver.solve(
+                cell, operating_point, mode, degradation=degradation
+            ).cell_state
+        y_scale, _ = self.steady_solver._scales(cell, boundary, initial_state)
+
+        # Restart at every boundary time point, where the load may jump or kink
+        edges = np.concatenate(([t0], boundary.breakpoints(t0, t1), [t1]))
+        z = initial_state.to_vector() / y_scale
+        states = []
+        for k, (start, end) in enumerate(zip(edges[:-1], edges[1:])):
+            inside = time[(time >= start) & (time <= end)]
+            if k > 0:
+                inside = inside[inside != start]  # already stored by the last segment
+            segment = np.unique(np.concatenate(([start, end], inside)))
+            solution = self._integrate(
+                segment,
+                z,
+                options,
+                cell=cell,
+                boundary=boundary,
+                mode=mode,
+                template=initial_state,
+                y_scale=y_scale,
+                degradation=degradation,
+                segment=(start, end),
+            )
+            z = solution[-1]
+            states.append(solution[np.isin(segment, inside)])
+        solution = np.concatenate(states) * y_scale
+
+        T = float(boundary.T)
+        voltage = np.empty(time.size)
+        current_density = np.empty((time.size, cell.elements))
+        state = initial_state
+        for k, (t, y) in enumerate(zip(time, solution)):
+            state = initial_state.from_vector(y)
+            voltage[k] = self._voltage(cell, state, boundary, t, mode, degradation)
+            current_density[k] = self.steady_solver._current_density(
+                cell, state, voltage[k], T, degradation
+            )
+        return TimeResult(
+            voltage=voltage,
+            current_density=current_density,
+            cell_state=state,
+            time=time,
+            solution=solution,
+        )
+
+    def rhs(self, t: float, y: np.ndarray, **kwargs) -> np.ndarray:
+        r"""
+        Scaled state derivative under the load at time t.
+
+        Parameters
+        ----------
+        t : float
+            Time [s].
+        y : np.ndarray
+            Scaled cell state (CellState.to_vector divided by the scales).
+        **kwargs
+            cell, boundary, mode, template (CellState with the field shapes),
+            y_scale, degradation, and segment (start, end) [s], forwarded from solve.
+
+        Returns
+        -------
+        np.ndarray
+            Scaled state derivative [1/s].
+
+        Notes
+        -----
+        .. math:: \frac{dz}{dt} = f\left(z \, s, V(t); y\right) / s
+
+        """
+        cell: Cell = kwargs["cell"]
+        boundary: BoundaryData = kwargs["boundary"]
+        y_scale = kwargs["y_scale"]
+        degradation = kwargs["degradation"]
+        start, end = kwargs["segment"]
+        # The load inside [start, end): a jump at end belongs to the next segment
+        t_load = min(t, np.nextafter(end, start))
+
+        state = kwargs["template"].from_vector(y * y_scale)
+        operating_point = copy.copy(boundary)
+        operating_point.V = self._voltage(
+            cell, state, boundary, t_load, kwargs["mode"], degradation
+        )
+        derivatives = cell._voltage_state_derivative(
+            state, operating_point, degradation
+        )
+        return derivatives.to_vector() / y_scale
+
+    @staticmethod
+    def _voltage(
+        cell: Cell,
+        state: CellState,
+        boundary: BoundaryData,
+        t: float,
+        mode: str,
+        degradation: np.ndarray | None = None,
+    ) -> float:
+        r"""
+        Cell voltage at time t: the boundary voltage, or the one carrying j_at(t).
+
+        Returns
+        -------
+        float
+            Voltage [V].
+
+        Notes
+        -----
+        .. math:: V = \left(\overline{\Delta\psi / R} - \bar{j}\right) / \overline{1/R}
+
+        """
+        if mode == "voltage":
+            return boundary.V_at(t)
+        psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
+        conductance = 1 / np.asarray(cell.resistance(float(boundary.T), degradation))
+        conductance = np.broadcast_to(conductance, psi_f[-1].shape)
+        return float(
+            (np.mean((psi_a[0] - psi_f[-1]) * conductance) - boundary.j_at(t))
+            / np.mean(conductance)
+        )
 
 
 class AsymptoticSolver(TimeSolver):
