@@ -1,10 +1,10 @@
 """
-Regression: the steady-state solvers reproduce the lumped model of 2_degradation.ipynb.
+Regression: the steady-state solvers reproduce the deprecated lumped model.
 
-The cells are those of nest/examples/tutorials/2_degradation_steady_state.ipynb. The
-reference values come from the lumped solver (Cell.solve_for_voltage,
-Cell.solve_for_time): the main case is printed in 2_degradation.ipynb, Activity 2
-was computed with the same lumped code (it is only plotted there).
+The cells are those of nest/examples/tutorials/2_degradation.ipynb. The reference
+values come from the lumped solver (Cell.solve_for_voltage, Cell.solve_for_time), as
+printed by the former lumped version of 2_degradation.ipynb (git history before the
+notebooks were ported); Activity 2 was computed with the same lumped code.
 
 Each tolerance is the current difference between the two models, rounded up a
 little, so that a change making the models diverge further fails the test.
@@ -23,7 +23,7 @@ CHANNEL = cell.ChannelGeometry(length=0.04, width=0.04, height=1e-3)
 L_TPB = 1e12  # m/m^3
 T_END = 5000.0  # h
 
-# Lumped model (2_degradation.ipynb)
+# Lumped model (former lumped 2_degradation.ipynb)
 LUMPED_CURRENT = 6964.348359560108  # A/m^2, mean current at 0.7 V, no degradation
 LUMPED_V_START = 0.6790261047197121  # V, 0.7 A/cm^2, beginning of life
 LUMPED_V_END = 0.6058245934825258  # V, after 5000 h
@@ -58,7 +58,7 @@ def make_conditions(V=0.7, j=0.7e4):
 
 def make_tutorial_cell(with_degradation: bool) -> cell.Cell:
     """
-    Cell of 2_degradation_steady_state.ipynb.
+    Cell of 2_degradation.ipynb.
 
     Returns
     -------
@@ -157,7 +157,7 @@ def make_tutorial_cell(with_degradation: bool) -> cell.Cell:
 
 def make_lazy_cell() -> cell.Cell:
     """
-    Activity 2 of 2_degradation_steady_state.ipynb: equivalent ASR, dummy electrodes.
+    Activity 2 of 2_degradation.ipynb: equivalent ASR, dummy electrodes.
 
     Returns
     -------

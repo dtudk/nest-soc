@@ -243,7 +243,7 @@ class SteadyStateSolver(Solver):
         circuit state. solve passes boundary.j: with fast kinetics (large gamma) the
         electrode potentials must follow the local Nernst voltage, and starting from
         the inlet gas the Newton iteration stalls (e.g. Activity 2 in
-        2_degradation_steady_state.ipynb at 75% fuel utilisation).
+        2_degradation.ipynb at 75% fuel utilisation).
 
         Parameters
         ----------

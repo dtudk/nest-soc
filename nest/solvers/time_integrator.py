@@ -535,6 +535,8 @@ class AsymptoticSolver(TimeSolver):
             Starting guess for the first steady state.
         options : dict, optional
             Extra keyword arguments for scipy.integrate.solve_ivp (e.g. events, max_step).
+            An event function is called as event(t, y) with t [h] and y the material
+            variables; a terminal event ends the result at the last output time reached.
 
         Returns
         -------
@@ -558,6 +560,9 @@ class AsymptoticSolver(TimeSolver):
             boundary=boundary,
             mode=mode,
         )
+        # A terminal event (options["events"]) stops the integration early: keep the
+        # output times reached, which are the first rows of time
+        time = time[: solution.shape[0]]
 
         # Steady state at each output time, for the integrated material variables
         voltage = np.empty(time.size)

@@ -9,7 +9,7 @@ __all__ = ["impedance"]
 
 @deprecated(
     "nest.eis.impedance is deprecated; use "
-    "nest.solvers.frequency.ImpendanceSolver instead (see 3_eis_solvers.ipynb "
+    "nest.solvers.frequency.ImpendanceSolver instead (see 3_eis.ipynb "
     "for the impedance of a transient)."
 )
 def impedance(

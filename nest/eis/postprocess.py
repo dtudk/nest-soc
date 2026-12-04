@@ -274,7 +274,7 @@ def _save_plot(fig, filename):
 
 @deprecated(
     "nest.eis.plot_impedance is deprecated; there is no replacement in "
-    "nest.solvers yet (see 3_eis_solvers.ipynb for plain matplotlib)."
+    "nest.solvers yet (see 3_eis.ipynb for plain matplotlib)."
 )
 def plot_impedance(
     cases, filename, *, experiment=None, imaginary_ylim=None, real_lim=None
@@ -363,7 +363,7 @@ def _trace(
 
 @deprecated(
     "nest.eis.plot_transient is deprecated; there is no replacement in "
-    "nest.solvers yet (see 3_eis_solvers.ipynb for plain matplotlib)."
+    "nest.solvers yet (see 3_eis.ipynb for plain matplotlib)."
 )
 def plot_transient(
     cases,
