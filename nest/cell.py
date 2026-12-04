@@ -239,14 +239,15 @@ class CellState:
             State with the values of y.
 
         """
-        shapes = [np.shape(field) for field in self.unpack_states()]
-        sizes = [int(np.prod(shape)) for shape in shapes]
-        psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = (
-            part.reshape(shape)
-            for part, shape in zip(
-                np.split(np.asarray(y), np.cumsum(sizes)[:-1]), shapes
-            )
-        )
+        y = np.asarray(y)
+        parts = []
+        start = 0
+        for field in self.unpack_states():
+            shape = np.shape(field)
+            end = start + int(np.prod(shape))
+            parts.append(y[start:end].reshape(shape))
+            start = end
+        psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = parts
         return CellState(
             fuel_channel_concentrations=c_cf,
             fuel_pore_concentrations=c_pf,
@@ -256,6 +257,32 @@ class CellState:
             air_channel_concentrations=c_ca,
             support_pore_concentrations=c_ps,
         )
+
+
+@dataclass(frozen=True)
+class FrozenTerms:
+    """
+    Model terms fixed by the temperature and the degradation material variables.
+
+    A solver that evaluates the cell many times at one temperature and frozen
+    degradation computes them once (Cell.frozen_terms) and passes them on.
+
+    Parameters
+    ----------
+    T : float
+        Temperature [K] the terms were computed at.
+    resistance : float or np.ndarray
+        Cell.resistance(T, degradation) [ohm m^2].
+    pol_factor_fuel, pol_factor_air : np.ndarray or None
+        Exchange-current factors of the electrodes (Layer.pol_factor); None
+        without polarization degradation.
+
+    """
+
+    T: float
+    resistance: float | np.ndarray
+    pol_factor_fuel: np.ndarray | None
+    pol_factor_air: np.ndarray | None
 
 
 @dataclass
@@ -516,11 +543,39 @@ class Cell:
         c, d = self.build_extraction(temperature)
         return c @ y + d * voltage
 
+    def frozen_terms(
+        self, T: float, degradation: np.ndarray | None = None
+    ) -> FrozenTerms:
+        """
+        Terms of the cell model fixed by the temperature and degradation.
+
+        Parameters
+        ----------
+        T : float
+            Temperature [K].
+        degradation : numpy.ndarray, optional
+            Degradation material variables y (layout of Cell.degradation_by_layer).
+
+        Returns
+        -------
+        FrozenTerms
+            Resistance and electrode exchange-current factors.
+
+        """
+        by_layer = self.degradation_by_layer(degradation)
+        return FrozenTerms(
+            T=float(T),
+            resistance=self.resistance(float(T), degradation),
+            pol_factor_fuel=self.electrode_fuel.pol_factor(by_layer["fuel"]),
+            pol_factor_air=self.electrode_air.pol_factor(by_layer["air"]),
+        )
+
     def _voltage_state_derivative(
         self,
         state: CellState,
         boundary: BoundaryData,
         degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> CellState:
         r"""
         Time derivatives of the cell state at the boundary voltage.
@@ -536,6 +591,9 @@ class Cell:
             Degradation material variables y (layout of Cell.degradation_by_layer):
             pol_deg scales the electrode exchange currents and ohm_deg thickens the
             electrolyte layers. None (default): no degradation.
+        terms : FrozenTerms, optional
+            Cell.frozen_terms(T, degradation), computed once by a solver that calls
+            this repeatedly; recomputed when missing or at another temperature.
 
         Returns
         -------
@@ -553,7 +611,8 @@ class Cell:
         fuel, air, support = self.electrode_fuel, self.electrode_air, self.fuel_support
         psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = state.unpack_states()
 
-        by_layer = self.degradation_by_layer(degradation)
+        if terms is None or terms.T != T:
+            terms = self.frozen_terms(T, degradation)
 
         # Channel gas seen by the electrodes: mean of each element's inlet and outlet face
         c_cf_electrode = self.channel_electrode_concentrations(
@@ -564,14 +623,14 @@ class Cell:
         )
 
         # Electrolyte current density [A/m^2]; positive in fuel-cell operation.
-        current = (-boundary.V - psi_f[-1] + psi_a[0]) / self.resistance(T, degradation)
+        current = (-boundary.V - psi_f[-1] + psi_a[0]) / terms.resistance
 
         # Electrode charge balances and Faradaic species sources.
         dpsi_f_dt, fuel_source = fuel.charge_balance(
-            psi_f, c_pf, T, 1, end_current=current, pol_deg=by_layer["fuel"]
+            psi_f, c_pf, T, 1, end_current=current, pol_factor=terms.pol_factor_fuel
         )
         dpsi_a_dt, air_source = air.charge_balance(
-            psi_a, c_pa, T, -1, start_current=current, pol_deg=by_layer["air"]
+            psi_a, c_pa, T, -1, start_current=current, pol_factor=terms.pol_factor_air
         )
 
         # Fuel-side gas transport, through the support when there is one.

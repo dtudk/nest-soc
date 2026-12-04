@@ -11,11 +11,60 @@ import numpy as np
 import scipy.integrate
 
 from nest.solvers.abstract import NestResult, Solver
+from nest.solvers.jacobian import FiniteDifferenceJacobian
 from nest.solvers.steadystate import SteadyStateResult, SteadyStateSolver
 
 if TYPE_CHECKING:
     from nest.boundary import BoundaryData
-    from nest.cell import Cell, CellState
+    from nest.cell import Cell, CellState, FrozenTerms
+
+# solve_ivp methods that accept a sparse Jacobian from a callable
+_SPARSE_JACOBIAN_METHODS = ("BDF", "Radau")
+
+
+class _CarriedJacobian:
+    r"""
+    Grouped finite-difference Jacobian of the scaled rhs, kept across segments.
+
+    solve_ivp evaluates the Jacobian when a segment starts; the state is continuous
+    over a breakpoint, so the last Jacobian of the previous segment is returned
+    there, and the integrator asks for a new one only when its Newton iteration
+    stalls. Later Jacobians perturb grouped columns (FiniteDifferenceJacobian).
+
+    Notes
+    -----
+    .. math:: J = \partial f / \partial z
+    """
+
+    def __init__(self, rhs, finite_difference: FiniteDifferenceJacobian):
+        self.rhs = rhs
+        self.finite_difference = finite_difference
+        self.last = None
+
+    def for_segment(self, rhs_kwargs: dict):
+        """
+        Jacobian callable jac(t, z) for solve_ivp on one segment.
+
+        Returns
+        -------
+        callable
+            Returns the carried Jacobian on its first call, then new ones.
+
+        """
+        carried = self.last
+
+        def jac(t, z):
+            nonlocal carried
+            if carried is not None:
+                matrix, carried = carried, None
+            else:
+                matrix = self.finite_difference(
+                    lambda z_: self.rhs(t, z_, **rhs_kwargs), z
+                )
+            self.last = matrix
+            return matrix
+
+        return jac
 
 
 @dataclass
@@ -197,6 +246,11 @@ class TransientSolver(TimeSolver):
     -----
     .. math:: \frac{dx}{dt} = f\left(x, V(t); y\right)
 
+    With "BDF" or "Radau" the Jacobian is a grouped finite difference
+    (nest.solvers.jacobian.FiniteDifferenceJacobian): the sparsity is learned once
+    per cell and mode and kept between solves, and the last Jacobian of a segment
+    starts the next one. A jac in options replaces it.
+
     """
 
     def __init__(
@@ -210,6 +264,8 @@ class TransientSolver(TimeSolver):
         self.steady_solver = (
             SteadyStateSolver() if steady_solver is None else steady_solver
         )
+        # Jacobian sparsity by (cell id, mode, number of unknowns), oldest first
+        self._sparsity: dict[tuple, FiniteDifferenceJacobian] = {}
 
     def solve(
         self,
@@ -275,23 +331,33 @@ class TransientSolver(TimeSolver):
         edges = np.concatenate(([t0], boundary.breakpoints(t0, t1), [t1]))
         z = initial_state.to_vector() / y_scale
         states = []
+        # The sparsity learned by earlier solves of this cell and mode is kept
+        key = (id(cell), mode, z.size)
+        finite_difference = self._sparsity.pop(key, None) or FiniteDifferenceJacobian()
+        if len(self._sparsity) >= 8:
+            self._sparsity.pop(next(iter(self._sparsity)))
+        self._sparsity[key] = finite_difference
+        jacobian = _CarriedJacobian(self.rhs, finite_difference)
+        terms = cell.frozen_terms(float(boundary.T), degradation)
         for k, (start, end) in enumerate(zip(edges[:-1], edges[1:])):
             inside = time[(time >= start) & (time <= end)]
             if k > 0:
                 inside = inside[inside != start]  # already stored by the last segment
             segment = np.unique(np.concatenate(([start, end], inside)))
-            solution = self._integrate(
-                segment,
-                z,
-                options,
+            rhs_kwargs = dict(
                 cell=cell,
                 boundary=boundary,
                 mode=mode,
                 template=initial_state,
                 y_scale=y_scale,
                 degradation=degradation,
+                terms=terms,
                 segment=(start, end),
             )
+            segment_options = dict(options or {})
+            if self.method in _SPARSE_JACOBIAN_METHODS:
+                segment_options.setdefault("jac", jacobian.for_segment(rhs_kwargs))
+            solution = self._integrate(segment, z, segment_options, **rhs_kwargs)
             z = solution[-1]
             states.append(solution[np.isin(segment, inside)])
         solution = np.concatenate(states) * y_scale
@@ -302,9 +368,11 @@ class TransientSolver(TimeSolver):
         state = initial_state
         for k, (t, y) in enumerate(zip(time, solution)):
             state = initial_state.from_vector(y)
-            voltage[k] = self._voltage(cell, state, boundary, t, mode, degradation)
+            voltage[k] = self._voltage(
+                cell, state, boundary, t, mode, degradation, terms
+            )
             current_density[k] = self.steady_solver._current_density(
-                cell, state, voltage[k], T, degradation
+                cell, state, voltage[k], T, degradation, terms
             )
         return TimeResult(
             voltage=voltage,
@@ -342,6 +410,7 @@ class TransientSolver(TimeSolver):
         boundary: BoundaryData = kwargs["boundary"]
         y_scale = kwargs["y_scale"]
         degradation = kwargs["degradation"]
+        terms = kwargs.get("terms")
         start, end = kwargs["segment"]
         # The load inside [start, end): a jump at end belongs to the next segment
         t_load = min(t, np.nextafter(end, start))
@@ -349,10 +418,10 @@ class TransientSolver(TimeSolver):
         state = kwargs["template"].from_vector(y * y_scale)
         operating_point = copy.copy(boundary)
         operating_point.V = self._voltage(
-            cell, state, boundary, t_load, kwargs["mode"], degradation
+            cell, state, boundary, t_load, kwargs["mode"], degradation, terms
         )
         derivatives = cell._voltage_state_derivative(
-            state, operating_point, degradation
+            state, operating_point, degradation, terms
         )
         return derivatives.to_vector() / y_scale
 
@@ -364,9 +433,12 @@ class TransientSolver(TimeSolver):
         t: float,
         mode: str,
         degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> float:
         r"""
         Cell voltage at time t: the boundary voltage, or the one carrying j_at(t).
+
+        terms (Cell.frozen_terms) gives the resistance, if known.
 
         Returns
         -------
@@ -381,7 +453,12 @@ class TransientSolver(TimeSolver):
         if mode == "voltage":
             return boundary.V_at(t)
         psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
-        conductance = 1 / np.asarray(cell.resistance(float(boundary.T), degradation))
+        resistance = (
+            cell.resistance(float(boundary.T), degradation)
+            if terms is None
+            else terms.resistance
+        )
+        conductance = 1 / np.asarray(resistance)
         conductance = np.broadcast_to(conductance, psi_f[-1].shape)
         return float(
             (np.mean((psi_a[0] - psi_f[-1]) * conductance) - boundary.j_at(t))

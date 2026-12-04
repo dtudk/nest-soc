@@ -7,15 +7,42 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 import numpy as np
 
-from nest.cell import CellState
+from nest.cell import CellState, FrozenTerms
 from nest.constants import F, R
 from nest.solvers.abstract import NestResult, Solver
+from nest.solvers.jacobian import FiniteDifferenceJacobian, LinearSolver
 
 if TYPE_CHECKING:
     from nest.boundary import BoundaryData
     from nest.cell import Cell
 
 _VOLTAGE_SCALE = 0.1  # [V]; typical size of potentials, used to scale the unknowns
+# A reused Jacobian is replaced when a step reduces the residual norm by less than this
+_REFRESH_RATIO = 0.3
+# Shortest line-search step tried with a reused Jacobian before replacing it
+_STALE_MIN_STEP = 0.1
+_MAX_CACHED_JACOBIANS = 8
+
+
+def _roundoff_step(z: np.ndarray) -> np.ndarray:
+    """
+    Finite-difference step of each unknown: smaller changes are not resolved.
+
+    Returns
+    -------
+    np.ndarray
+        Step of each scaled unknown, shaped like z.
+
+    """
+    return np.sqrt(np.finfo(float).eps) * np.maximum(1.0, np.abs(z))
+
+
+class _NewtonJacobian:
+    """Finite-difference Jacobian (with its learned sparsity) and its factorization."""
+
+    def __init__(self):
+        self.finite_difference = FiniteDifferenceJacobian()
+        self.linear: LinearSolver | None = None
 
 
 @dataclass
@@ -59,11 +86,19 @@ class SteadyStateSolver(Solver):
         Default is 1e-10.
     maxiter : int, optional
         Maximum number of Newton iterations. Default is 50.
+    reuse_jacobian : bool, optional
+        Keep the factorized Jacobian between Newton steps and between solves of the
+        same cell and mode, and replace it only when the residual stops dropping
+        fast. Default is True; False recomputes it at every step (plain Newton).
 
     Notes
     -----
     Each residual is scaled to a current density [A/m^2], so one tolerance covers
     the charge, pore-gas, and channel-gas balances.
+
+    The Jacobian is a forward difference: the first one per cell and mode is dense,
+    and its nonzero pattern then lets columns that share no row be perturbed
+    together (nest.solvers.jacobian.FiniteDifferenceJacobian).
 
     Special case: for an electrode with infinite ionic conductivity
     (Conductivity(sigma0=np.inf)), the solver uses one potential unknown per element
@@ -73,10 +108,40 @@ class SteadyStateSolver(Solver):
 
     """
 
-    def __init__(self, tol: float = 1e-6, xtol: float = 1e-10, maxiter: int = 50):
+    def __init__(
+        self,
+        tol: float = 1e-6,
+        xtol: float = 1e-10,
+        maxiter: int = 50,
+        reuse_jacobian: bool = True,
+    ):
         self.tol = tol
         self.xtol = xtol
         self.maxiter = maxiter
+        self.reuse_jacobian = reuse_jacobian
+        # Jacobians by (cell id, mode, number of unknowns), oldest first
+        self._jacobians: dict[tuple, _NewtonJacobian] = {}
+
+    def _cached_jacobian(self, key: tuple) -> _NewtonJacobian:
+        """
+        Jacobian kept for this problem; the sparsity is always kept, the
+        factorization only with reuse_jacobian.
+
+        Returns
+        -------
+        _NewtonJacobian
+            Cached (or new) Jacobian for key.
+
+        """
+        jacobian = self._jacobians.pop(key, None)
+        if jacobian is None:
+            jacobian = _NewtonJacobian()
+            if len(self._jacobians) >= _MAX_CACHED_JACOBIANS:
+                self._jacobians.pop(next(iter(self._jacobians)))
+        if not self.reuse_jacobian:
+            jacobian.linear = None
+        self._jacobians[key] = jacobian
+        return jacobian
 
     def solve(
         self,
@@ -120,6 +185,7 @@ class SteadyStateSolver(Solver):
         )
         y_scale, residual_scale = self._scales(cell, boundary, template)
         n_states = y_scale.size
+        terms = cell.frozen_terms(T, degradation)
 
         def unpack(z: np.ndarray) -> tuple[CellState, float]:
             state = template.from_vector(z[:n_states] * y_scale)
@@ -131,13 +197,13 @@ class SteadyStateSolver(Solver):
             operating_point = copy.copy(boundary)
             operating_point.V = voltage
             derivatives = cell._voltage_state_derivative(
-                state, operating_point, degradation
+                state, operating_point, degradation, terms
             )
             balances = residual_scale * derivatives.to_vector()
             if mode == "voltage":
                 return balances
             mean_current = np.mean(
-                self._current_density(cell, state, voltage, T, degradation)
+                self._current_density(cell, state, voltage, T, degradation, terms)
             )
             return np.append(balances, mean_current - boundary.j)
 
@@ -154,7 +220,8 @@ class SteadyStateSolver(Solver):
             z = np.append(z, voltage_guess / _VOLTAGE_SCALE)
             positive = np.append(positive, False)
 
-        z, max_residual, iterations = self._newton(residual, z, positive)
+        jacobian = self._cached_jacobian((id(cell), mode, z.size))
+        z, max_residual, iterations = self._newton(residual, z, positive, jacobian)
 
         state, voltage = unpack(z)
         return SteadyStateResult(
@@ -257,9 +324,12 @@ class SteadyStateSolver(Solver):
         voltage: float,
         T: float,
         degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> np.ndarray:
         """
         Local electrolyte current density [A/m^2], shaped (n_x,).
+
+        terms (Cell.frozen_terms at T and degradation) gives the resistance, if known.
 
         Returns
         -------
@@ -268,7 +338,10 @@ class SteadyStateSolver(Solver):
 
         """
         psi_f, psi_a = state.fuel_electrode_potentials, state.air_electrode_potentials
-        return (-voltage - psi_f[-1] + psi_a[0]) / cell.resistance(T, degradation)
+        resistance = (
+            cell.resistance(T, degradation) if terms is None else terms.resistance
+        )
+        return (-voltage - psi_f[-1] + psi_a[0]) / resistance
 
     @staticmethod
     def _open_circuit_voltage(state: CellState) -> float:
@@ -372,10 +445,18 @@ class SteadyStateSolver(Solver):
         return np.repeat(y_scales, sizes), np.repeat(residual_scales, sizes)
 
     def _newton(
-        self, residual, z: np.ndarray, positive: np.ndarray | None = None
+        self,
+        residual,
+        z: np.ndarray,
+        positive: np.ndarray | None = None,
+        jacobian: _NewtonJacobian | None = None,
     ) -> tuple[np.ndarray, float, int]:
         """
         Damped Newton iteration with a finite-difference Jacobian.
+
+        With reuse_jacobian the factorized Jacobian is kept while each step reduces
+        the residual norm by at least _REFRESH_RATIO; a reused Jacobian whose step
+        fails the line search is replaced, so only a fresh one can fail the solve.
 
         Parameters
         ----------
@@ -385,6 +466,8 @@ class SteadyStateSolver(Solver):
             Scaled starting guess.
         positive : np.ndarray, optional
             Boolean mask of unknowns that must stay positive (concentrations).
+        jacobian : _NewtonJacobian, optional
+            Jacobian kept from an earlier solve of the same problem; None starts anew.
 
         Returns
         -------
@@ -396,7 +479,9 @@ class SteadyStateSolver(Solver):
             Number of Newton iterations.
 
         """
+        jacobian = _NewtonJacobian() if jacobian is None else jacobian
         r = residual(z)
+        fresh = False  # whether the Jacobian was evaluated at the current z
         for iteration in range(self.maxiter + 1):
             max_residual = float(np.max(np.abs(r)))
             if max_residual <= self.tol:
@@ -404,39 +489,89 @@ class SteadyStateSolver(Solver):
             if iteration == self.maxiter:
                 break
 
-            jacobian = self._jacobian(residual, z, r)
-            try:
-                step = np.linalg.solve(jacobian, -r)
-            except np.linalg.LinAlgError:
-                step = np.linalg.lstsq(jacobian, -r, rcond=None)[0]
-            # Converged to roundoff: stiff balances can keep the residual above tol.
-            if np.max(np.abs(step)) <= self.xtol:
-                return z, max_residual, iteration
-
-            # Start from the largest step that keeps the concentrations positive,
-            # then halve it until the residual norm decreases.
-            norm = np.linalg.norm(r)
-            alpha = self._max_step(z, step, positive)
             while True:
-                z_new = z + alpha * step
-                r_new = residual(z_new)
-                if (
-                    np.all(np.isfinite(r_new))
-                    and np.linalg.norm(r_new) < (1 - 1e-4 * alpha) * norm
-                ):
+                if jacobian.linear is None:
+                    jacobian.linear = LinearSolver(
+                        jacobian.finite_difference(residual, z, r)
+                    )
+                    fresh = True
+                step = jacobian.linear.solve(-r)
+                if np.max(np.abs(step)) <= self.xtol:
+                    # Converged to roundoff: stiff balances can keep the residual
+                    # above tol. Only a fresh Jacobian can tell.
+                    if fresh:
+                        return z, max_residual, iteration
+                    jacobian.linear = None
+                    continue
+                accepted = self._line_search(
+                    residual, z, r, step, positive, 1e-8 if fresh else _STALE_MIN_STEP
+                )
+                if accepted is not None:
                     break
-                alpha /= 2
-                if alpha < 1e-8:
+                if fresh and np.all(np.abs(step) <= _roundoff_step(z)):
+                    # Smaller than the finite-difference step: at the roundoff floor
+                    return z, max_residual, iteration
+                if fresh and jacobian.finite_difference.last_was_dense:
                     raise RuntimeError(
                         f"Steady solver line search failed at iteration {iteration}; "
                         f"max residual {max_residual:.3g} A/m^2"
                     )
+                # A reused Jacobian: evaluate it anew. A fresh grouped one may have
+                # missed a nonzero: make the next one dense.
+                if fresh:
+                    jacobian.finite_difference.reset()
+                jacobian.linear = None
+
+            z_new, r_new = accepted
+            if not self.reuse_jacobian or np.linalg.norm(
+                r_new
+            ) > _REFRESH_RATIO * np.linalg.norm(r):
+                jacobian.linear = None
+            fresh = False
             z, r = z_new, r_new
 
         raise RuntimeError(
             f"Steady solver did not converge in {self.maxiter} iterations; "
             f"max residual {max_residual:.3g} A/m^2"
         )
+
+    def _line_search(
+        self,
+        residual,
+        z: np.ndarray,
+        r: np.ndarray,
+        step: np.ndarray,
+        positive: np.ndarray | None,
+        min_alpha: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        r"""
+        Backtracking along the Newton step until the residual norm decreases.
+
+        Starts from the largest step that keeps the concentrations positive and
+        halves it while it is at least min_alpha.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray] or None
+            New unknowns and their residual, or None if no step was accepted.
+
+        Notes
+        -----
+        .. math:: \|r(z + \alpha \Delta z)\| < (1 - 10^{-4}\alpha) \|r(z)\|
+
+        """
+        norm = np.linalg.norm(r)
+        alpha = self._max_step(z, step, positive)
+        while alpha >= min_alpha:
+            z_new = z + alpha * step
+            r_new = residual(z_new)
+            if (
+                np.all(np.isfinite(r_new))
+                and np.linalg.norm(r_new) < (1 - 1e-4 * alpha) * norm
+            ):
+                return z_new, r_new
+            alpha /= 2
+        return None
 
     @staticmethod
     def _max_step(

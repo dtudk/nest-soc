@@ -214,21 +214,24 @@ class DustyGas(PorousTransport):
         viscosity = gas.viscosity(T, x)
         permeability = porosity_factor * self.dp**2 / 32
 
-        # Coefficient matrix of the binary dusty-gas equations.
-        matrix = np.empty(pressure.shape + (2, 2))
-        matrix[..., 0, 0] = 1 / DK[0] + x[1] / D12
-        matrix[..., 0, 1] = -x[0] / D12
-        matrix[..., 1, 0] = -x[1] / D12
-        matrix[..., 1, 1] = 1 / DK[1] + x[0] / D12
+        # Coefficient matrix [[a, b], [c, d]] of the binary dusty-gas equations,
+        # solved in closed form (Cramer's rule) at every position.
+        a = 1 / DK[0] + x[1] / D12
+        b = -x[0] / D12
+        c_ = -x[1] / D12
+        d = 1 / DK[1] + x[0] / D12
 
         driving = -grad_c - permeability / viscosity * c / DK.reshape(
             (2,) + (1,) * (c.ndim - 1)
         ) * (R * T * grad_c.sum(axis=0))
 
-        rhs = np.moveaxis(driving, 0, -1)[..., None]
-        flux = np.linalg.solve(matrix, rhs)[..., 0]
-
-        return np.moveaxis(flux, -1, 0)
+        determinant = a * d - b * c_
+        return np.stack(
+            (
+                (d * driving[0] - b * driving[1]) / determinant,
+                (a * driving[1] - c_ * driving[0]) / determinant,
+            )
+        )
 
 
 class NoTransportLoss(PorousTransport):
@@ -351,18 +354,13 @@ class BinaryFick(PorousTransport):
                 [self.epsilon / self.tau * self.D_knudsen(T, gas.species[0])]
             )
         elif len(gas.species) == 2:
-            D_ij = gas.D_ij(0, 1, T, P)
-            return np.array(
-                [
-                    1
-                    / (
-                        (self.epsilon / self.tau * self.D_knudsen(T, gas.species[i]))
-                        ** (-1)
-                        + (self.epsilon / self.tau * D_ij) ** (-1)
-                    )
-                    for i in range(2)
-                ]
+            porosity_factor = self.epsilon / self.tau
+            D_ij = porosity_factor * np.asarray(gas.D_ij(0, 1, T, P))
+            D_K = porosity_factor * np.array(
+                [self.D_knudsen(T, specie) for specie in gas.species]
             )
+            # Bosanquet: Knudsen and molecular resistances in series
+            return 1 / (1 / D_K.reshape((2,) + (1,) * D_ij.ndim) + 1 / D_ij)
         else:
             raise ValueError(
                 "Binary Fick is only valid for pure substance or binary mixture"

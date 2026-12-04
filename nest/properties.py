@@ -352,6 +352,20 @@ class Mixture:
         x = np.asarray(xs, dtype=float)
         viscosities = [specie.viscosity(T) for specie in self.species]
         molar_masses = [specie.M for specie in self.species]
+        if np.ndim(T) == 0:
+            # One temperature: the interaction matrix phi_ij is scalar, so the
+            # mixing rule is two array operations
+            mu = np.array(viscosities, dtype=float)
+            M = np.array(molar_masses, dtype=float)
+            phi = (
+                1
+                + np.sqrt(mu[:, None] / mu[None, :]) * (M[None, :] / M[:, None]) ** 0.25
+            ) ** 2 / np.sqrt(8 * (1 + M[:, None] / M[None, :]))
+            denominators = np.tensordot(phi, x, axes=(1, 0))
+            viscosity = np.sum(
+                x * mu.reshape((-1,) + (1,) * (x.ndim - 1)) / denominators, axis=0
+            )
+            return float(viscosity) if np.ndim(viscosity) == 0 else viscosity
         viscosity = np.zeros(np.broadcast_shapes(x[0].shape, np.shape(T)))
 
         for i, mu_i in enumerate(viscosities):

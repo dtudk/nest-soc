@@ -190,7 +190,7 @@ class Layer:
             )
         return self.transport
 
-    def i_F_vol(self, V, T, Ps, pol_deg=None):
+    def i_F_vol(self, V, T, Ps, pol_deg=None, pol_factor=None):
         r"""
         Volumetric Faradaic current [A/m^3] for Butler-Volmer kinetics.
 
@@ -210,6 +210,8 @@ class Layer:
             Material variable for polarization degradation (one per element along the
             channel); scales the exchange current by degradation.pol_deg, as in V_act.
             None (default) leaves the exchange current unchanged.
+        pol_factor : float or numpy.ndarray, optional
+            degradation.pol_deg(pol_deg), if already evaluated; replaces pol_deg.
 
         Returns
         -------
@@ -231,12 +233,34 @@ class Layer:
                 "TPB-based kinetics (exchange_current_prefactor) need tpb_density"
             )
         j_0 = self.kinetic.j_0(T, Ps)
-        if pol_deg is not None and self.degradation.pol_active:
-            j_0 = j_0 * _elementwise(self.degradation.pol_deg, pol_deg)
+        if pol_factor is None:
+            pol_factor = self.pol_factor(pol_deg)
+        if pol_factor is not None:
+            j_0 = j_0 * pol_factor
         if self.tpb_density is not None and tpb_based:
             return self.tpb_density * self.kinetic.j(V, T, j_0)
         # Area-based kinetics (gamma): the area current, spread evenly over the thickness
         return self.kinetic.j(V, T, j_0) / self.delta
+
+    def pol_factor(self, pol_deg=None):
+        """
+        Exchange-current factor for polarization degradation, degradation.pol_deg.
+
+        Parameters
+        ----------
+        pol_deg : float or numpy.ndarray, optional
+            Material variable for polarization degradation (one per element along the
+            channel).
+
+        Returns
+        -------
+        float, numpy.ndarray or None
+            The factor with the shape of pol_deg; None without degradation.
+
+        """
+        if pol_deg is None or not self.degradation.pol_active:
+            return None
+        return _elementwise(self.degradation.pol_deg, pol_deg)
 
     def V_ohm(self, j: float, T: float, **kwargs) -> float:
         """
@@ -308,6 +332,7 @@ class Layer:
         start_current: float | np.ndarray = 0.0,
         end_current: float | np.ndarray = 0.0,
         pol_deg: float | np.ndarray | None = None,
+        pol_factor: float | np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         r"""
         Transient charge balance in a discretized electrode.
@@ -328,6 +353,8 @@ class Layer:
             Ionic current densities at the first and last faces [A/m^2].
         pol_deg : float or numpy.ndarray, optional
             Material variable for polarization degradation, shaped (n_x,); see i_F_vol.
+        pol_factor : float or numpy.ndarray, optional
+            Layer.pol_factor(pol_deg), if already evaluated; replaces pol_deg.
 
         Returns
         -------
@@ -355,7 +382,9 @@ class Layer:
         # Each potential node sets the potential of the gas nodes it covers
         potential_gas = np.repeat(potential, n_z // n_p, axis=0)
         overpotential = potential_gas - sign * self.kinetic.V_nernst_half(T, pressures)
-        reaction_current = self.i_F_vol(overpotential, T, pressures, pol_deg=pol_deg)
+        reaction_current = self.i_F_vol(
+            overpotential, T, pressures, pol_deg=pol_deg, pol_factor=pol_factor
+        )
         reaction_per_node = reaction_current.reshape(
             (n_p, n_z // n_p) + reaction_current.shape[1:]
         ).mean(axis=1)
@@ -524,6 +553,27 @@ class Layer:
         return self.V_ohm(j, T, **kwargs) + self.V_act(j, T, Ps, **kwargs)
 
 
+def _same_transport(first: PorousTransport, second: PorousTransport) -> bool:
+    """
+    Whether two transport models are the same object, or of one type with equal
+    parameters (e.g. a support and an electrode defined with the same values).
+
+    Returns
+    -------
+    bool
+        True if both give the same flux for the same gas.
+
+    """
+    if first is second:
+        return True
+    if type(first) is not type(second):
+        return False
+    try:
+        return bool(vars(first) == vars(second))
+    except ValueError:  # array parameters: no single truth value
+        return False
+
+
 def interface_flux(
     first: Layer,
     second: Layer,
@@ -561,7 +611,8 @@ def interface_flux(
     c1, c2 = c_first[:, -1], c_second[:, 0]
     face = (d2 * c1 + d1 * c2) / (d1 + d2)
     transport_1, transport_2 = first.porous_transport(), second.porous_transport()
-    if transport_1 is transport_2:
+    if _same_transport(transport_1, transport_2):
+        # One material: the two half cells are one gradient over d1 + d2
         return transport_1.flux(T, gas, face, (c2 - c1) / (d1 + d2))
 
     # Different materials: add the two half-cell transport resistances in series.
