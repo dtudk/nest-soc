@@ -177,6 +177,10 @@ class SteadyStateSolver(Solver):
         """
         if mode not in ("voltage", "current"):
             raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
+        if cell.energy_balance and initial_state is None:
+            initial_state = self._energy_balance_start(
+                cell, boundary, mode, degradation
+            )
         T = float(boundary.T)
         template = (
             self.initial_state(cell, boundary, current_density=float(boundary.j))
@@ -192,6 +196,12 @@ class SteadyStateSolver(Solver):
             voltage = z[n_states] * _VOLTAGE_SCALE if mode == "current" else boundary.V
             return state, float(voltage)
 
+        def local_current(state: CellState, voltage: float) -> np.ndarray:
+            # Current of each element, at the energy-balance temperature if enabled
+            operating_point = copy.copy(boundary)
+            operating_point.V = voltage
+            return cell.local_current(state, operating_point, degradation, terms)
+
         def residual(z: np.ndarray) -> np.ndarray:
             state, voltage = unpack(z)
             operating_point = copy.copy(boundary)
@@ -202,9 +212,7 @@ class SteadyStateSolver(Solver):
             balances = residual_scale * derivatives.to_vector()
             if mode == "voltage":
                 return balances
-            mean_current = np.mean(
-                self._current_density(cell, state, voltage, T, degradation, terms)
-            )
+            mean_current = np.mean(local_current(state, voltage))
             return np.append(balances, mean_current - boundary.j)
 
         z = template.to_vector() / y_scale
@@ -226,11 +234,70 @@ class SteadyStateSolver(Solver):
         state, voltage = unpack(z)
         return SteadyStateResult(
             voltage=voltage,
-            current_density=self._current_density(cell, state, voltage, T, degradation),
+            current_density=local_current(state, voltage),
             cell_state=state,
             residual=max_residual,
             iterations=iterations,
         )
+
+    def _energy_balance_start(
+        self,
+        cell: Cell,
+        boundary: BoundaryData,
+        mode: str,
+        degradation: np.ndarray | None,
+        min_step: float = 1 / 64,
+    ) -> CellState:
+        r"""
+        Starting state for a cell with energy_balance, by continuation in the heat.
+
+        The default guess has unbalanced currents, which would heat the cell far
+        off. Starting from the isothermal steady state, the heat of the energy
+        balance is switched on in steps (Cell._heat_scale from 0 to 1), each solved
+        from the last; a step that fails is halved.
+
+        Returns
+        -------
+        CellState
+            Steady state with the full heat (or the last isothermal-start state, if
+            the first full step already converged).
+
+        Raises
+        ------
+        RuntimeError
+            If a step below min_step still fails.
+
+        Notes
+        -----
+        .. math:: \lambda: 0 \rightarrow 1, \quad q_k \rightarrow \lambda q_k
+
+        """
+        stepped = copy.copy(cell)
+        stepped.energy_balance = False
+        state = self.solve(stepped, boundary, mode, degradation=degradation).cell_state
+        stepped.energy_balance = True
+        scale, step = 0.0, 1.0
+        while scale < 1.0:
+            trial = min(1.0, scale + step)
+            stepped._heat_scale = trial
+            try:
+                state = self.solve(
+                    stepped,
+                    boundary,
+                    mode,
+                    initial_state=state,
+                    degradation=degradation,
+                ).cell_state
+            except RuntimeError:
+                step /= 2
+                if step < min_step:
+                    raise RuntimeError(
+                        "Steady solver with energy_balance did not converge: "
+                        f"continuation stalled at {scale:.0%} of the heat"
+                    ) from None
+                continue
+            scale = trial
+        return state
 
     def initial_state(
         self, cell: Cell, boundary: BoundaryData, current_density: float = 0.0

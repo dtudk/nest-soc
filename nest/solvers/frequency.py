@@ -324,6 +324,12 @@ class ImpendanceSolver(FrequencySolver):
         -----
         .. math:: Z(\omega) = -\left[C (i\omega I - A)^{-1} B + D\right]^{-1}
         """
+        if cell.energy_balance:
+            raise ValueError(
+                "ImpendanceSolver does not support energy_balance: its temperature is "
+                "quasi-steady (no thermal mass) and would follow the excitation "
+                "instantly"
+            )
         frequency = np.atleast_1d(np.asarray(frequency, dtype=float))
         omega = 2 * np.pi * frequency
         voltage = float(boundary.V)

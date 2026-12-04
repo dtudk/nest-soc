@@ -315,6 +315,11 @@ class TransientSolver(TimeSolver):
                 raise ValueError(
                     "TransientSolver requires capacitance_volumetric on both electrodes"
                 )
+        if cell.energy_balance:
+            raise ValueError(
+                "TransientSolver does not support energy_balance: its temperature is "
+                "quasi-steady (no thermal mass) and would follow the load instantly"
+            )
         time = np.asarray(time, dtype=float)
         t0, t1 = float(time[0]), float(time[-1])
 

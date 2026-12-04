@@ -150,25 +150,37 @@ class Specie:
         value = chebval(theta, viscosity_coefficients)
         return float(value) if value.ndim == 0 else value
 
-    def a(self, T: float) -> np.ndarray:
+    def a(self, T: float | np.ndarray) -> np.ndarray:
         """
         NASA coefficients for given temperature (T).
 
         Parameters
         ----------
-        T : float
-            Temperature [K]
+        T : float or numpy.ndarray
+            Temperature [K]; an array gives the coefficients of each temperature.
 
         Returns
         -------
         numpy.ndarray
-            NASA coefficients and temperature limits for the range containing T
+            NASA coefficients and temperature limits for the range containing T,
+            shaped (11,) for a scalar T and (11,) + T.shape for an array.
 
         """
+        if np.ndim(T) == 0:
+            for c in self.cs:
+                if c[9] <= T <= c[10]:
+                    return c
+            raise ValueError("Undefined coefficients for specified temperature")
+        T = np.asarray(T, dtype=float)
+        coefficients = np.empty((len(self.cs[0]),) + T.shape)
+        found = np.zeros(T.shape, dtype=bool)
         for c in self.cs:
-            if c[9] <= T <= c[10]:
-                return c
-        raise ValueError("Undefined coefficients for specified temperature")
+            inside = (c[9] <= T) & (T <= c[10]) & ~found
+            coefficients[:, inside] = np.asarray(c, dtype=float)[:, None]
+            found |= inside
+        if not found.all():
+            raise ValueError("Undefined coefficients for specified temperature")
+        return coefficients
 
     def cp(self, T: float) -> float:
         """

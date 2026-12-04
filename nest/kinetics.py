@@ -165,7 +165,8 @@ class Kinetic:
             potential = self.Vt_nernst_half(T)
             for nu, partial_pressure in zip(self.nu, Ps):
                 if nu != 0:
-                    potential += (
+                    # Not in place: with T per element, potential grows to Ps[0].shape
+                    potential = potential + (
                         R * T / (self.n_e * F) * nu * np.log(partial_pressure / P_0)
                     )
             return potential

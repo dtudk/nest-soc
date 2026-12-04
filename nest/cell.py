@@ -19,6 +19,9 @@ from nest.layers import Layer, interface_flux
 from nest.boundary import BoundaryData
 from nest.properties import Mixture
 
+# Temperature range [K] of Cell.temperature_profile, inside the NASA polynomial data
+_TEMPERATURE_LIMITS = (300.0, 3000.0)
+
 
 @dataclass(frozen=True)
 class ChannelGeometry:
@@ -360,8 +363,11 @@ class Cell:
         The support is used for gas transport only.
     energy_balance : bool, optional
         If True, the temperature along the cell follows an adiabatic energy
-        balance: the heat released in each element, j*A*(V - V_thermoneutral),
+        balance: the heat released in each element, j*A*(V_thermoneutral - V),
         heats the fuel and air flows. If False (default), the cell is isothermal.
+        The temperature is quasi-steady (no thermal mass; Cell.temperature_profile),
+        so SteadyStateSolver and AsymptoticSolver support it, while TransientSolver
+        and ImpendanceSolver do not.
 
     Notes
     -----
@@ -399,6 +405,9 @@ class Cell:
         self.air_channel = air_channel
         self.fuel_support = fuel_support
         self.energy_balance = energy_balance
+        # Fraction of the heat in Cell.temperature_profile; below 1 only while
+        # SteadyStateSolver switches the energy balance on in steps (continuation)
+        self._heat_scale = 1.0
 
     @property
     def grid(self) -> Grid:
@@ -570,6 +579,121 @@ class Cell:
             pol_factor_air=self.electrode_air.pol_factor(by_layer["air"]),
         )
 
+    def temperature_profile(
+        self,
+        state: CellState,
+        boundary: BoundaryData,
+        degradation: np.ndarray | None = None,
+    ) -> np.ndarray:
+        r"""
+        Temperature at the element faces along the channel [K].
+
+        With energy_balance, the heat released in each element heats the fuel and
+        air flows leaving it (adiabatic, quasi-steady: no thermal mass), as in the
+        lumped model; each element is at the temperature of its inlet face. The
+        flows follow from the local currents of the state (Faraday's law).
+        Without energy_balance, the inlet temperature everywhere.
+
+        Parameters
+        ----------
+        state : CellState
+            Cell state; its electrode potentials give the local currents.
+        boundary : BoundaryData
+            Voltage [V], inlet temperature [K], and inlet molar flows [mol/s].
+        degradation : numpy.ndarray, optional
+            Degradation material variables y (layout of Cell.degradation_by_layer).
+
+        Returns
+        -------
+        np.ndarray
+            Face temperatures [K], shaped (n_x + 1,): the inlet, then the outlet of
+            each element. Element k is at the temperature of face k.
+
+        Notes
+        -----
+        .. math:: T_{k+1} = T_k + \frac{j_k A_k \left(V_{tn}(T_k) - V\right)}{\sum_i \dot{n}_i c_{p,i}(T_k)}
+
+        """
+        n_x = self.elements
+        faces = np.full(n_x + 1, float(boundary.T))
+        if not self.energy_balance:
+            return faces
+        fuel, air = self.electrode_fuel, self.electrode_air
+        voltage = float(boundary.V)
+        driving = (
+            -voltage
+            - state.fuel_electrode_potentials[-1]
+            + state.air_electrode_potentials[0]
+        )
+        element_area = self.area / n_x
+        fuel_flows = np.asarray(boundary.n_fuel, dtype=float)
+        air_flows = np.asarray(boundary.n_air, dtype=float)
+        for k in range(n_x):
+            T = faces[k]
+            resistance = np.broadcast_to(self.resistance(T, degradation), (n_x,))[k]
+            current = driving[k] / resistance
+            # Flows leaving the element (Faraday's law), as Cell.dn_fuel / Cell.dn_air
+            fuel_flows = fuel_flows + fuel.kinetic.mol_flux(current) * element_area
+            air_flows = air_flows + air.kinetic.mol_flux(current) * element_area
+            heat_capacity = self.heat_capacity_flow(
+                fuel.kinetic.gas, fuel_flows, T
+            ) + self.heat_capacity_flow(air.kinetic.gas, air_flows, T)
+            heat = (
+                self._heat_scale
+                * current
+                * element_area
+                * (self.V_thermoneutral(T) - voltage)
+            )
+            # Guard for unconverged states (e.g. Newton trial steps), whose currents
+            # can be far off: keep the temperature where the gas properties are defined
+            faces[k + 1] = np.clip(T + heat / heat_capacity, *_TEMPERATURE_LIMITS)
+        return faces
+
+    def local_current(
+        self,
+        state: CellState,
+        boundary: BoundaryData,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
+    ) -> np.ndarray:
+        r"""
+        Electrolyte current density of each element at boundary.V [A/m^2].
+
+        Parameters
+        ----------
+        state : CellState
+            Cell state.
+        boundary : BoundaryData
+            Voltage [V], inlet temperature [K], and inlet molar flows [mol/s].
+        degradation : numpy.ndarray, optional
+            Degradation material variables y (layout of Cell.degradation_by_layer).
+        terms : FrozenTerms, optional
+            Cell.frozen_terms at the inlet temperature; gives the resistance without
+            energy_balance.
+
+        Returns
+        -------
+        np.ndarray
+            Current density [A/m^2], shaped (n_x,); positive in fuel-cell operation.
+
+        Notes
+        -----
+        .. math:: j_k = \frac{\psi_{a,k}^{(0)} - \psi_{f,k}^{(-1)} - V}{R(T_k)}
+
+        """
+        driving = (
+            -float(boundary.V)
+            - state.fuel_electrode_potentials[-1]
+            + state.air_electrode_potentials[0]
+        )
+        if self.energy_balance:
+            T = self.temperature_profile(state, boundary, degradation)[:-1]
+            return driving / self.resistance(T, degradation)
+        T = float(boundary.T)
+        if terms is None or terms.T != T:
+            terms = self.frozen_terms(T, degradation)
+        return driving / terms.resistance
+
     def _voltage_state_derivative(
         self,
         state: CellState,
@@ -607,23 +731,33 @@ class Cell:
         """
         if self.fuel_channel is None or self.air_channel is None:
             raise ValueError("Transient model requires fuel_channel and air_channel")
-        T = float(boundary.T)
+        T_inlet = float(boundary.T)
         fuel, air, support = self.electrode_fuel, self.electrode_air, self.fuel_support
         psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = state.unpack_states()
 
-        if terms is None or terms.T != T:
-            terms = self.frozen_terms(T, degradation)
+        if terms is None or terms.T != T_inlet:
+            terms = self.frozen_terms(T_inlet, degradation)
+
+        # Temperature of the elements (T) and of the channel faces (T_faces): the inlet
+        # temperature, or the energy-balance profile (Cell.temperature_profile)
+        if self.energy_balance:
+            T_faces = self.temperature_profile(state, boundary, degradation)
+            T = T_faces[:-1]
+            resistance = self.resistance(T, degradation)
+        else:
+            T = T_faces = T_inlet
+            resistance = terms.resistance
 
         # Channel gas seen by the electrodes: mean of each element's inlet and outlet face
         c_cf_electrode = self.channel_electrode_concentrations(
-            c_cf, boundary.n_fuel, boundary.fuel_pressure, T
+            c_cf, boundary.n_fuel, boundary.fuel_pressure, T_inlet
         )
         c_ca_electrode = self.channel_electrode_concentrations(
-            c_ca, boundary.n_air, boundary.air_pressure, T
+            c_ca, boundary.n_air, boundary.air_pressure, T_inlet
         )
 
         # Electrolyte current density [A/m^2]; positive in fuel-cell operation.
-        current = (-boundary.V - psi_f[-1] + psi_a[0]) / terms.resistance
+        current = (-boundary.V - psi_f[-1] + psi_a[0]) / resistance
 
         # Electrode charge balances and Faradaic species sources.
         dpsi_f_dt, fuel_source = fuel.charge_balance(
@@ -678,7 +812,7 @@ class Cell:
             fuel_channel_flux,
             boundary.n_fuel,
             boundary.fuel_pressure,
-            T,
+            T_faces,
         )
         dc_ca_dt = self.channel_gas_balance(
             self.air_channel,
@@ -686,7 +820,7 @@ class Cell:
             air_channel_flux,
             boundary.n_air,
             boundary.air_pressure,
-            T,
+            T_faces,
         )
 
         return CellState(
@@ -746,7 +880,7 @@ class Cell:
         electrode_flux: np.ndarray,
         inlet_flows: np.ndarray,
         pressure: float,
-        T: float,
+        T: float | np.ndarray,
     ) -> np.ndarray:
         r"""
         Transient gas balance along a channel, with upwind convection.
@@ -763,8 +897,9 @@ class Cell:
             Inlet species molar flows [mol/s].
         pressure : float
             Channel pressure [Pa].
-        T : float
-            Temperature [K].
+        T : float or np.ndarray
+            Temperature [K]; an array gives the temperature of each face, shaped
+            (n_x + 1,): the inlet, then each element outlet (Cell.temperature_profile).
 
         Returns
         -------
@@ -780,11 +915,17 @@ class Cell:
         spacing = geometry.length / n_x
         width_active = self.area / geometry.length
         channel_area = geometry.width * geometry.height
-        total_concentration = pressure / (R * T)
+        # Total gas concentration [mol/m^3]: scalar, or at each face (inlet first)
+        total_concentration = pressure / (R * np.asarray(T, dtype=float))
+        inlet_total = (
+            total_concentration
+            if total_concentration.ndim == 0
+            else total_concentration[0]
+        )
 
         inlet_flows = np.asarray(inlet_flows, dtype=float)
         inlet_flow = inlet_flows.sum()
-        inlet_concentrations = inlet_flows / inlet_flow * total_concentration
+        inlet_concentrations = inlet_flows / inlet_flow * inlet_total
 
         # Total molar flow [mol/s] at each face, reduced by exchange with the cell.
         molar_flow = np.concatenate(
@@ -968,10 +1109,17 @@ class Cell:
         .. math:: \frac{dy}{dt} = f(y, j, \eta, p^*, T)
 
         """
-        T, P, voltage = float(boundary.T), boundary.P, boundary.V
+        P, voltage = boundary.P, boundary.V
         fuel, air = self.electrode_fuel, self.electrode_air
         n_x = self.elements
         n_pol, n_ohm = self.count_pol_deg(), self.count_ohm_deg()
+        # Element temperatures: the inlet temperature, or the energy-balance profile
+        T = (
+            self.temperature_profile(state, boundary, y)[:-1]
+            if self.energy_balance
+            else float(boundary.T)
+        )
+        T_element = np.broadcast_to(T, (n_x,))
         # Local current with the degraded resistance (ohm_deg of the electrolyte layers)
         current = (
             -voltage
@@ -1001,7 +1149,7 @@ class Cell:
                 j=current[e],
                 n_fuel=Ps_fuel_site[:, e],
                 n_air=Ps_air_site[:, e],
-                T=T,
+                T=float(T_element[e]),
                 P=P,
                 fuel_pressure=boundary.fuel_pressure,
                 air_pressure=boundary.air_pressure,
@@ -1018,7 +1166,9 @@ class Cell:
             for layer in self.electrolyte:
                 if layer.degradation.ohm_active:
                     m = y[n_pol * n_x + i + e * n_ohm]
-                    layer_state.V = layer.V_ohm(current[e], T, ohm_deg=m)
+                    layer_state.V = layer.V_ohm(
+                        current[e], float(T_element[e]), ohm_deg=m
+                    )
                     ohm_deg_dt[i + e * n_ohm] = layer.degradation.material_dt(
                         m, layer_state, t, eta_fuel=eta_fuel[e]
                     )
@@ -1036,7 +1186,7 @@ class Cell:
     # nest.solvers.steadystate.SteadyStateSolve and is kept until the tutorials and
     # examples that use it are ported.
 
-    # New solver: No replacement yet: the energy balance is not in the resolved model.
+    # Also used by the resolved model: Cell.temperature_profile (energy balance).
     @staticmethod
     def heat_capacity_flow(gas, n: np.ndarray, T: float) -> float:
         """

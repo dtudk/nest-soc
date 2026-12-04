@@ -54,7 +54,7 @@ def test_terminal_event_ends_the_result(make_boundary):
     def thick_oxide(t, y):
         return np.mean(cell.degradation_by_layer(y)["electrolyte"][1]) - threshold
 
-    thick_oxide.terminal = True
+    thick_oxide.terminal = True  # ty: ignore[unresolved-attribute]
     result = AsymptoticSolver().solve(
         cell, make_boundary(j=2000.0), TIMES, "current", options={"events": thick_oxide}
     )

@@ -326,7 +326,7 @@ class Layer:
         self,
         potential: np.ndarray,
         concentrations: np.ndarray,
-        T: float,
+        T: float | np.ndarray,
         sign: int,
         *,
         start_current: float | np.ndarray = 0.0,
@@ -345,8 +345,8 @@ class Layer:
             potential node then covering n_z / n_p gas nodes.
         concentrations : numpy.ndarray
             Species concentrations [mol/m^3], shaped (n_s, n_z, n_x).
-        T : float
-            Temperature [K]
+        T : float or numpy.ndarray
+            Temperature [K]; an array gives one per element, shaped (n_x,).
         sign : int
             Sign of the equilibrium potential: +1 for the fuel electrode, -1 for the air electrode.
         start_current, end_current : float or numpy.ndarray, optional
@@ -406,7 +406,7 @@ class Layer:
     def gas_balance(
         self,
         concentrations: np.ndarray,
-        T: float,
+        T: float | np.ndarray,
         gas: Mixture,
         source: float | np.ndarray = 0.0,
         *,
@@ -422,8 +422,8 @@ class Layer:
         ----------
         concentrations : numpy.ndarray
             Species concentrations [mol/m^3], shaped (n_s, n_z, n_x).
-        T : float
-            Temperature [K]
+        T : float or numpy.ndarray
+            Temperature [K]; an array gives one per element, shaped (n_x,).
         gas : Mixture
             Gas in the pores; passed in because a support layer has no reaction gas.
         source : float or numpy.ndarray, optional
@@ -579,7 +579,7 @@ def interface_flux(
     second: Layer,
     c_first: np.ndarray,
     c_second: np.ndarray,
-    T: float,
+    T: float | np.ndarray,
     gas: Mixture,
 ) -> np.ndarray:
     r"""
@@ -591,8 +591,8 @@ def interface_flux(
         Layers on each side; the last cell of first touches the first cell of second.
     c_first, c_second : numpy.ndarray
         Concentrations [mol/m^3], shaped (n_s, n_z, n_x) for each layer.
-    T : float
-        Temperature [K]
+    T : float or numpy.ndarray
+        Temperature [K]; an array gives one per element, shaped (n_x,).
     gas : Mixture
         Gas in the pores.
 
@@ -618,10 +618,12 @@ def interface_flux(
     # Different materials: add the two half-cell transport resistances in series.
     n_species, n_x = c1.shape
     basis = np.broadcast_to(np.eye(n_species)[:, None, :], (n_species, n_x, n_species))
+    # The basis puts a unit-gradient axis after the elements: T per element as (n_x, 1)
+    T_basis = T if np.ndim(T) == 0 else np.asarray(T, dtype=float)[:, None]
     matrices = [
         -np.moveaxis(
             transport.flux(
-                T, gas, np.broadcast_to(face[..., None], basis.shape), basis
+                T_basis, gas, np.broadcast_to(face[..., None], basis.shape), basis
             ),
             0,
             1,

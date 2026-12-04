@@ -36,7 +36,7 @@ class PorousTransport(ABC):
         self.epsilon = epsilon
         self.tau = tau
 
-    def D_knudsen(self, T: float, specie: Specie) -> float:
+    def D_knudsen(self, T: float | np.ndarray, specie: Specie) -> float | np.ndarray:
         """
         Knudsen diffusion coefficient [m^2/s].
 
@@ -62,7 +62,7 @@ class PorousTransport(ABC):
     @abstractmethod
     def flux(
         self,
-        temperature: float,
+        temperature: float | np.ndarray,
         gas: Mixture,
         concentrations: np.ndarray,
         concentration_gradient: np.ndarray,
@@ -164,7 +164,7 @@ class DustyGas(PorousTransport):
 
     def flux(
         self,
-        temperature: float,
+        temperature: float | np.ndarray,
         gas: Mixture,
         concentrations: np.ndarray,
         concentration_gradient: np.ndarray,
@@ -195,7 +195,8 @@ class DustyGas(PorousTransport):
         """
         if len(gas.species) != 2:
             raise ValueError("Dusty-Gas Model requires a binary mixture")
-        T = float(temperature)
+        # Scalar, or one temperature per position (broadcast over c.shape[1:])
+        T = np.asarray(temperature, dtype=float)
         c = np.asarray(concentrations, dtype=float)
         grad_c = np.asarray(concentration_gradient, dtype=float)
 
@@ -203,11 +204,14 @@ class DustyGas(PorousTransport):
         pressure = R * T * c.sum(axis=0)
         x = c / c.sum(axis=0)
 
-        # Effective molecular and Knudsen diffusivities [m²/s].
+        # Effective molecular and Knudsen diffusivities [m²/s], DK shaped like c.
         porosity_factor = self.epsilon / self.tau
         D12 = porosity_factor * gas.D_ij(0, 1, T, pressure)
-        DK = porosity_factor * np.array(
-            [self.D_knudsen(T, specie) for specie in gas.species]
+        DK = porosity_factor * np.stack(
+            [
+                np.broadcast_to(self.D_knudsen(T, specie), c.shape[1:])
+                for specie in gas.species
+            ]
         )
 
         # Gas viscosity [Pa s] and porous permeability [m²].
@@ -221,9 +225,9 @@ class DustyGas(PorousTransport):
         c_ = -x[1] / D12
         d = 1 / DK[1] + x[0] / D12
 
-        driving = -grad_c - permeability / viscosity * c / DK.reshape(
-            (2,) + (1,) * (c.ndim - 1)
-        ) * (R * T * grad_c.sum(axis=0))
+        driving = -grad_c - permeability / viscosity * c / DK * (
+            R * T * grad_c.sum(axis=0)
+        )
 
         determinant = a * d - b * c_
         return np.stack(
@@ -254,7 +258,7 @@ class NoTransportLoss(PorousTransport):
 
     def flux(
         self,
-        temperature: float,
+        temperature: float | np.ndarray,
         gas: Mixture,
         concentrations: np.ndarray,
         concentration_gradient: np.ndarray,
@@ -319,7 +323,9 @@ class BinaryFick(PorousTransport):
 
     """
 
-    def D_eff(self, T: float, P: float | np.ndarray, gas: Mixture) -> np.ndarray:
+    def D_eff(
+        self, T: float | np.ndarray, P: float | np.ndarray, gas: Mixture
+    ) -> np.ndarray:
         """
         Effective binary diffusivity [m^2/s].
 
@@ -356,11 +362,15 @@ class BinaryFick(PorousTransport):
         elif len(gas.species) == 2:
             porosity_factor = self.epsilon / self.tau
             D_ij = porosity_factor * np.asarray(gas.D_ij(0, 1, T, P))
-            D_K = porosity_factor * np.array(
-                [self.D_knudsen(T, specie) for specie in gas.species]
+            # T may be an array (one per position): D_K shaped (2,) + D_ij.shape
+            D_K = porosity_factor * np.stack(
+                [
+                    np.broadcast_to(self.D_knudsen(T, specie), D_ij.shape)
+                    for specie in gas.species
+                ]
             )
             # Bosanquet: Knudsen and molecular resistances in series
-            return 1 / (1 / D_K.reshape((2,) + (1,) * D_ij.ndim) + 1 / D_ij)
+            return 1 / (1 / D_K + 1 / D_ij)
         else:
             raise ValueError(
                 "Binary Fick is only valid for pure substance or binary mixture"
@@ -400,7 +410,7 @@ class BinaryFick(PorousTransport):
 
     def flux(
         self,
-        temperature: float,
+        temperature: float | np.ndarray,
         gas: Mixture,
         concentrations: np.ndarray,
         concentration_gradient: np.ndarray,
@@ -429,7 +439,8 @@ class BinaryFick(PorousTransport):
         .. math:: N_i = -D_i^{\mathrm{eff}} \frac{\mathrm{d} c_i}{\mathrm{d} x}
 
         """
-        T = float(temperature)
+        # Scalar, or one temperature per position (broadcast over c.shape[1:])
+        T = np.asarray(temperature, dtype=float)
         c = np.asarray(concentrations, dtype=float)
         grad_c = np.asarray(concentration_gradient, dtype=float)
         D = np.asarray(self.D_eff(T, R * T * c.sum(axis=0), gas), dtype=float)
@@ -602,7 +613,7 @@ class StefanMaxwell(PorousTransport):
 
     def flux(
         self,
-        temperature: float,
+        temperature: float | np.ndarray,
         gas: Mixture,
         concentrations: np.ndarray,
         concentration_gradient: np.ndarray,
