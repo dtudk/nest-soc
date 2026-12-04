@@ -102,7 +102,7 @@ def iv_curve_co2():
     for i, V in enumerate(voltages):
         activity = np.zeros(DTU_cell.elements)
         conditions.V = V
-        solutions = DTU_cell.solve_for_voltage(conditions)
+        solutions = DTU_cell.solve_for_voltage(conditions)  # ty: ignore[deprecated]
         currents[i] = np.sum(solutions[1]) / DTU_cell.elements
         # Calculating threshold for carbon formation
         T = conditions.T

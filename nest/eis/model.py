@@ -7,6 +7,9 @@ import numpy as np
 from nest.boundary import BoundaryData
 from nest.cell import Cell
 from nest.constants import R
+from nest.layers import interface_flux
+
+from ._deprecation import deprecated
 
 __all__ = ["Model"]
 
@@ -54,6 +57,10 @@ class _Grid:
         )
 
 
+@deprecated(
+    "nest.eis.Model is deprecated; use Cell with "
+    "nest.solvers.steadystate.SteadyStateSolver instead."
+)
 class Model:
     """Cell equations for steady and transient solvers.
 
@@ -113,11 +120,21 @@ class Model:
             self.air_channel.length,
         )
         self.support_transport = (
-            fuel.transport if support is None else support.transport
+            fuel.porous_transport() if support is None else support.porous_transport()
         )
         self.width_active = cell.area / self.fuel_channel.length
         self.fuel_pressure = boundary.fuel_pressure
         self.air_pressure = boundary.air_pressure
+
+        for name, electrode in (("fuel", fuel), ("air", air)):
+            if electrode.capacitance_volumetric is None:
+                raise ValueError(
+                    f"EIS model requires capacitance_volumetric on the {name} electrode"
+                )
+            if np.isinf(electrode.conductivity.sigma0):
+                raise ValueError(
+                    f"EIS model requires a finite ionic conductivity on the {name} electrode"
+                )
 
         self.sigma_f = float(fuel.conductivity.sigma(self.T))
         self.sigma_a = float(air.conductivity.sigma(self.T))
@@ -303,219 +320,6 @@ class Model:
         psi_f, psi_a = self.unpack_state(y)[:2]
         return float(np.mean(psi_a[0] - psi_f[-1]) - current_density * self.resistance)
 
-    def _electrode_charge_balance(
-        self, side, potential, concentrations, *, start_current=0.0, end_current=0.0
-    ):
-        """Calculate electrode potential derivatives and reaction sources.
-
-        Parameters
-        ----------
-        side : str
-            "fuel" or "air".
-        potential : ndarray
-            Electronic-minus-ionic potential [V], shaped (n_z, n_x).
-        concentrations : ndarray
-            Species concentrations [mol/m^3], shaped (2, n_z, n_x).
-        start_current, end_current : float or ndarray, optional
-            Ionic current densities at the first and last faces [A/m^2].
-
-        Returns
-        -------
-        potential_rate : ndarray
-            dpsi/dt [V/s], from C_vol*dpsi/dt = dj_ion/dz - i_reaction.
-        species_source : ndarray
-            nu*i_reaction/(n_e*F) [mol/(m^3 s)]. The caller reverses the air sign.
-
-        """
-        if side == "fuel":
-            electrode = self.cell.electrode_fuel
-            kinetic = electrode.kinetic
-            conductivity, spacing = self.sigma_f, self.grid.dz_fuel
-            equilibrium = kinetic.V_nernst_half(self.T, R * self.T * concentrations)
-        else:
-            electrode = self.cell.electrode_air
-            kinetic = electrode.kinetic
-            conductivity, spacing = self.sigma_a, self.grid.dz_air
-            equilibrium = -kinetic.V_nernst_half(self.T, R * self.T * concentrations)
-
-        overpotential = potential - equilibrium
-        reaction_current = electrode.i_F_vol(
-            overpotential, self.T, R * self.T * concentrations
-        )
-        ionic_current = np.empty((potential.shape[0] + 1, self.n_x))
-        ionic_current[0], ionic_current[-1] = start_current, end_current
-        ionic_current[1:-1] = conductivity * np.diff(potential, axis=0) / spacing
-        potential_rate = (
-            np.diff(ionic_current, axis=0) / spacing - reaction_current
-        ) / electrode.capacitance_volumetric
-        species_source = np.moveaxis(
-            kinetic.mol_flux(reaction_current[..., None]), -1, 0
-        )
-        return potential_rate, species_source
-
-    def _support_to_fuel_flux(self, c_ps, c_pf):
-        """Calculate gas flux from the support into the fuel electrode.
-
-        Parameters
-        ----------
-        c_ps, c_pf : ndarray
-            Support and fuel-electrode concentrations [mol/m^3],
-            shaped (2, n_zs, n_x) and (2, n_zf, n_x).
-
-        Returns
-        -------
-        molar_flux : ndarray
-            Species flux [mol/(m^2 s)], shaped (2, n_x).
-            Positive from support to fuel electrode.
-
-        """
-        support = self.support_transport
-        electrode = self.cell.electrode_fuel
-        gas = electrode.kinetic.gas
-        ds, df = self.grid.dz_support / 2, self.grid.dz_fuel / 2
-        cs, cf = c_ps[:, -1], c_pf[:, 0]
-        face = (df * cs + ds * cf) / (ds + df)
-        if support is electrode.transport:
-            return support.dusty_gas_flux(self.T, gas, face, (cf - cs) / (ds + df))
-
-        basis = np.zeros((2, self.n_x, 2))
-        basis[0, :, 0], basis[1, :, 1] = 1.0, 1.0
-        matrices = []
-        for transport in (support, electrode.transport):
-            response = transport.dusty_gas_flux(
-                self.T, gas, np.broadcast_to(face[..., None], basis.shape), basis
-            )
-            matrices.append(-np.moveaxis(response, 0, 1))
-        resistance = ds * np.linalg.inv(matrices[0]) + df * np.linalg.inv(matrices[1])
-        return -np.linalg.solve(resistance, (cf - cs).T[..., None])[..., 0].T
-
-    def _porous_gas_balance(
-        self,
-        concentrations,
-        species_source,
-        gas,
-        transport,
-        spacing,
-        *,
-        channel_concentrations=None,
-        channel_at_start=True,
-        start_flux=0.0,
-        end_flux=0.0,
-    ):
-        """Calculate gas concentration derivatives in an electrode or support.
-
-        Parameters
-        ----------
-        concentrations : ndarray
-            Species concentrations [mol/m^3], shaped (2, n_z, n_x).
-        species_source : float or ndarray
-            Reaction source per total material volume [mol/(m^3 s)]; zero for support.
-        gas : Mixture
-            Gas species and properties.
-        transport : PorousTransport
-            Porosity, tortuosity, and pore diameter.
-        spacing : float
-            Cell thickness [m].
-        channel_concentrations : ndarray, optional
-            Adjacent channel concentrations [mol/m^3], shaped (2, n_x).
-        channel_at_start : bool, optional
-            True places the channel at the first face; False at the last.
-        start_flux, end_flux : float or ndarray, optional
-            Boundary species fluxes [mol/(m^2 s)].
-
-        Returns
-        -------
-        dc_dt : ndarray
-            Concentration derivatives [mol/(m^3 s)], from epsilon*dc/dt = -dN/dz + S.
-        molar_flux : ndarray
-            Species fluxes at all faces [mol/(m^2 s)], shaped (2, n_z + 1, n_x).
-
-        """
-        molar_flux = np.zeros((2, concentrations.shape[1] + 1, self.n_x))
-        molar_flux[:, 0], molar_flux[:, -1] = start_flux, end_flux
-        if concentrations.shape[1] > 1:
-            molar_flux[:, 1:-1] = transport.dusty_gas_flux(
-                self.T,
-                gas,
-                (concentrations[:, :-1] + concentrations[:, 1:]) / 2,
-                (concentrations[:, 1:] - concentrations[:, :-1]) / spacing,
-            )
-        if channel_concentrations is not None:
-            edge, direction = (0, 1) if channel_at_start else (-1, -1)
-            molar_flux[:, edge] = transport.dusty_gas_flux(
-                self.T,
-                gas,
-                (concentrations[:, edge] + channel_concentrations) / 2,
-                direction
-                * (concentrations[:, edge] - channel_concentrations)
-                / (spacing / 2),
-            )
-        return (
-            -np.diff(molar_flux, axis=1) / spacing + species_source
-        ) / transport.epsilon, molar_flux
-
-    def _channel_gas_balance(self, side, concentrations, electrode_flux):
-        r"""Calculate channel concentration derivatives from flow and gas exchange.
-
-        Parameters
-        ----------
-        side : str
-            "fuel" or "air".
-        concentrations : ndarray
-            Channel concentrations [mol/m^3], shaped (2, n_x).
-        electrode_flux : ndarray
-            Species flux [mol/(m^2 s)], shaped (2, n_x).
-
-        Returns
-        -------
-        dc_dt : ndarray
-            Channel concentration derivatives [mol/(m^3 s)].
-
-        Notes
-        -----
-        .. math::
-            \frac{dc}{dt} = -\frac{d(u c)}{dx} - (w_{active}/A_{channel}) N_{out}.
-
-        """
-        if side == "fuel":
-            inlet_concentrations, inlet_velocity = self.c_in_f, self.u_in_f
-            geometry, pressure = self.fuel_channel, self.fuel_pressure
-        else:
-            inlet_concentrations, inlet_velocity = self.c_in_a, self.u_in_a
-            geometry, pressure = self.air_channel, self.air_pressure
-
-        spacing = geometry.length / self.n_x
-        width_active = self.cell.area / geometry.length
-
-        # Channel cross sectiona area
-        channel_area = geometry.width * geometry.height
-
-        # Inlet molar flow rate
-        inlet_molar_flow = inlet_velocity * channel_area * pressure / (R * self.T)
-
-        # Molar flow rate [mol/s]
-        molar_flow = np.concatenate(
-            (
-                [inlet_molar_flow],
-                inlet_molar_flow
-                - np.cumsum(width_active * spacing * electrode_flux.sum(axis=0)),
-            )
-        )
-
-        # Gas velocity [m/s]
-        velocity = molar_flow * R * self.T / (pressure * channel_area)
-
-        # Convective species flux.
-        molar_flux = np.empty((2, self.n_x + 1))
-        molar_flux[:, 0] = velocity[0] * inlet_concentrations
-        molar_flux[:, 1:] = velocity[1:] * concentrations
-
-        # Channel species conservation
-        return (
-            -np.diff(molar_flux, axis=1) / spacing
-            - width_active / channel_area * electrode_flux
-        )
-
     def time_derivatives(self, t: float, y: np.ndarray, voltage: float) -> np.ndarray:
         r"""Evaluate the coupled electrochemical and gas conservation equations.
 
@@ -543,73 +347,87 @@ class Model:
 
         """
         psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = self.unpack_state(y)
+        fuel, air, T = self.cell.electrode_fuel, self.cell.electrode_air, self.T
+
+        # Channel gas seen by the electrodes: mean of each element's inlet and outlet face
+        c_cf_electrode = self.cell.channel_electrode_concentrations(
+            c_cf, self.boundary.n_fuel, self.fuel_pressure, T
+        )
+        c_ca_electrode = self.cell.channel_electrode_concentrations(
+            c_ca, self.boundary.n_air, self.air_pressure, T
+        )
 
         # Electrolyte current density [A/m²].
         current = self.current_density(y, voltage)
 
         # Electrode charge balances and Faradaic species sources.
-        dpsi_f_dt, fuel_source = self._electrode_charge_balance(
-            "fuel", psi_f, c_pf, end_current=current
+        dpsi_f_dt, fuel_source = fuel.charge_balance(
+            psi_f, c_pf, T, 1, end_current=current
         )
-        dpsi_a_dt, air_source = self._electrode_charge_balance(
-            "air", psi_a, c_pa, start_current=current
+        dpsi_a_dt, air_source = air.charge_balance(
+            psi_a, c_pa, T, -1, start_current=current
         )
 
         # Fuel-side gas transport, with or without a support layer.
-        if self.n_zs:
-            support_to_fuel_flux = self._support_to_fuel_flux(c_ps, c_pf)
-
-            dc_ps_dt, flux_s = self._porous_gas_balance(
+        support = self.cell.fuel_support
+        if self.n_zs and support is not None:
+            support_to_fuel_flux = interface_flux(
+                support, fuel, c_ps, c_pf, T, fuel.kinetic.gas
+            )
+            dc_ps_dt, flux_s = support.gas_balance(
                 c_ps,
-                0.0,
-                self.cell.electrode_fuel.kinetic.gas,
-                self.support_transport,
-                self.grid.dz_support,
-                channel_concentrations=c_cf,
+                T,
+                fuel.kinetic.gas,
+                channel_concentrations=c_cf_electrode,
                 end_flux=support_to_fuel_flux,
             )
-
-            dc_pf_dt, _ = self._porous_gas_balance(
+            dc_pf_dt, _ = fuel.gas_balance(
                 c_pf,
+                T,
+                fuel.kinetic.gas,
                 fuel_source,
-                self.cell.electrode_fuel.kinetic.gas,
-                self.cell.electrode_fuel.transport,
-                self.grid.dz_fuel,
                 start_flux=support_to_fuel_flux,
             )
-
             fuel_channel_flux = flux_s[:, 0]
-
         else:
             dc_ps_dt = np.empty_like(c_ps)
-
-            dc_pf_dt, flux_f_gas = self._porous_gas_balance(
+            dc_pf_dt, flux_f_gas = fuel.gas_balance(
                 c_pf,
+                T,
+                fuel.kinetic.gas,
                 fuel_source,
-                self.cell.electrode_fuel.kinetic.gas,
-                self.cell.electrode_fuel.transport,
-                self.grid.dz_fuel,
-                channel_concentrations=c_cf,
+                channel_concentrations=c_cf_electrode,
             )
-
             fuel_channel_flux = flux_f_gas[:, 0]
 
-        # Air-side porous gas transport.
-        dc_pa_dt, flux_a_gas = self._porous_gas_balance(
+        # Air-side porous gas transport; the air source sign is reversed.
+        dc_pa_dt, flux_a_gas = air.gas_balance(
             c_pa,
+            T,
+            air.kinetic.gas,
             -air_source,
-            self.cell.electrode_air.kinetic.gas,
-            self.cell.electrode_air.transport,
-            self.grid.dz_air,
-            channel_concentrations=c_ca,
+            channel_concentrations=c_ca_electrode,
             channel_at_start=False,
         )
-
         air_channel_flux = -flux_a_gas[:, -1]
 
         # Channel gas conservation.
-        dc_cf_dt = self._channel_gas_balance("fuel", c_cf, fuel_channel_flux)
-        dc_ca_dt = self._channel_gas_balance("air", c_ca, air_channel_flux)
+        dc_cf_dt = self.cell.channel_gas_balance(
+            self.fuel_channel,
+            c_cf,
+            fuel_channel_flux,
+            self.boundary.n_fuel,
+            self.fuel_pressure,
+            T,
+        )
+        dc_ca_dt = self.cell.channel_gas_balance(
+            self.air_channel,
+            c_ca,
+            air_channel_flux,
+            self.boundary.n_air,
+            self.air_pressure,
+            T,
+        )
 
         return self.pack_state(
             dpsi_f_dt,

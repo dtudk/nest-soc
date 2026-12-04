@@ -5,9 +5,9 @@ from copy import copy
 import numpy as np
 
 from nest.constants import F, R, P_atm
-from nest.layers import Layer, PorousTransport
+from nest.layers import Layer, DustyGas
 from nest.properties import BasicSpecies, Mixture
-from nest.eis import Model
+from nest.eis import Model  # ty: ignore[deprecated]
 
 
 def test_equilibrium(model):
@@ -28,10 +28,10 @@ def test_equilibrium(model):
 
 def test_species_conservation(model):
     # fuel support with different transport properties.
-    support = PorousTransport(dp=200e-9, epsilon=0.42, tau=3.5)
+    support = DustyGas(dp=200e-9, epsilon=0.42, tau=3.5)
     cell = copy(model.cell)
     cell.fuel_support = Layer(delta=model.cell.fuel_support.delta, transport=support)
-    model = Model(
+    model = Model(  # ty: ignore[deprecated]
         cell,
         model.boundary,
         model.n_x,
@@ -94,7 +94,7 @@ def test_species_conservation(model):
         dz = electrode.delta / dc_p.shape[1]
 
         # Gas accumulation in porous electrode and support.
-        porous_rate = electrode.transport.epsilon * dz * dc_p.sum(axis=1)
+        porous_rate = electrode.porous_transport().epsilon * dz * dc_p.sum(axis=1)
         if dc_s is not None:
             porous_rate += support.epsilon * model.grid.dz_support * dc_s.sum(axis=1)
 
@@ -130,7 +130,7 @@ def test_stoichiometry(model):
     expected_h2 = (
         model.cell.electrode_fuel.capacitance_volumetric
         * dpsi_f
-        / (2 * F * model.cell.electrode_fuel.transport.epsilon)
+        / (2 * F * model.cell.electrode_fuel.porous_transport().epsilon)
     )
     np.testing.assert_allclose(dc_pf[0], expected_h2)
     np.testing.assert_allclose(dc_pf[1], -dc_pf[0])
@@ -139,7 +139,7 @@ def test_stoichiometry(model):
     expected_o2 = (
         -model.cell.electrode_air.capacitance_volumetric
         * dpsi_a
-        / (4 * F * model.cell.electrode_air.transport.epsilon)
+        / (4 * F * model.cell.electrode_air.porous_transport().epsilon)
     )
     np.testing.assert_allclose(dc_pa[0], expected_o2)
     np.testing.assert_allclose(dc_pa[1], 0, atol=1e-12)
@@ -148,12 +148,12 @@ def test_stoichiometry(model):
 def test_dusty_gas():
     T = 1073.15
     gas = Mixture((BasicSpecies.H2, BasicSpecies.H2O))
-    transport = PorousTransport(dp=600e-9, epsilon=0.3, tau=2.0)
+    transport = DustyGas(dp=600e-9, epsilon=0.3, tau=2.0)
 
     c = P_atm / (R * T) * np.array([0.3, 0.7])
     gradient = np.array([100.0, 400.0])
 
-    flux = transport.dusty_gas_flux(T, gas, c, gradient)
+    flux = transport.flux(T, gas, c, gradient)
 
     # DGM equations
     pressure = c.sum() * R * T

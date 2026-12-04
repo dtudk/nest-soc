@@ -6,10 +6,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ._deprecation import deprecated
 
 __all__ = ["ExternalCircuit"]
 
 
+@deprecated(
+    "nest.eis.ExternalCircuit is deprecated; there is no replacement in "
+    "nest.solvers yet."
+)
 @dataclass(frozen=True)
 class ExternalCircuit:
     r"""External circuit definition for current-interrupt simulations.

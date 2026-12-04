@@ -5,9 +5,9 @@ import numpy as np
 
 from nest.boundary import BoundaryData
 from nest.cell import Cell, ChannelGeometry
-from nest.layers import ButlerVolmer, Conductivity, Layer, PorousTransport
+from nest.layers import ButlerVolmer, Conductivity, Layer, DustyGas
 from nest.properties import BasicSpecies, Mixture
-from nest.eis import Model, solve_steady
+from nest.eis import Model, solve_steady  # ty: ignore[deprecated]
 from nest.constants import R
 
 
@@ -24,7 +24,7 @@ def reference_case():
 
     porosity = 0.3
     tortuosity = 1.23 * (1 - porosity) ** (4 / 3) / porosity
-    transport = PorousTransport(dp=600e-9, epsilon=porosity, tau=tortuosity)
+    transport = DustyGas(dp=600e-9, epsilon=porosity, tau=tortuosity)
     fuel = Layer(
         delta=10e-6,
         transport=transport,
@@ -110,9 +110,9 @@ def main():
         cases = []
         for n in levels:
             grid = BASE_GRID | {parameter: n}
-            model = Model(cell, boundary, **grid)
+            model = Model(cell, boundary, **grid)  # ty: ignore[deprecated]
             try:
-                result = solve_steady(model, voltage=voltage, tol=1e-6)
+                result = solve_steady(model, voltage=voltage, tol=1e-6)  # ty: ignore[deprecated]
             except RuntimeError as error:
                 raise RuntimeError(
                     f"Grid {grid}, voltage={voltage} V: {error}"

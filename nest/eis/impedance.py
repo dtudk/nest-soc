@@ -2,9 +2,16 @@
 
 import numpy as np
 
+from ._deprecation import deprecated
+
 __all__ = ["impedance"]
 
 
+@deprecated(
+    "nest.eis.impedance is deprecated; use "
+    "nest.solvers.frequency.ImpendanceSolver instead (see 3_eis.ipynb "
+    "for the impedance of a transient)."
+)
 def impedance(
     time, voltage, current_density, frequencies, voltage_before, current_before
 ):

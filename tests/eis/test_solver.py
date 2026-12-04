@@ -2,13 +2,13 @@
 
 import numpy as np
 
-from nest.eis import solve_steady, solve_transient, voltage_ramp
+from nest.eis import solve_steady, solve_transient, voltage_ramp  # ty: ignore[deprecated]
 
 
 def test_steady(model):
     initial = model.initial_state()
     voltage = model.voltage_for_current(initial) + 0.01
-    steady = solve_steady(model, voltage)
+    steady = solve_steady(model, voltage)  # ty: ignore[deprecated]
 
     # convergence test and negative electrolysis current
     assert steady.success
@@ -23,9 +23,9 @@ def test_voltage_ramp(model):
     times = np.concatenate(([0.0], np.geomspace(1e-8, 1e-3, 15)))
 
     # a 50 mV voltage ramp from open circuit
-    protocol = voltage_ramp(ocv, ocv + 0.05, tau=1e-5)
+    protocol = voltage_ramp(ocv, ocv + 0.05, tau=1e-5)  # ty: ignore[deprecated]
 
-    result = solve_transient(
+    result = solve_transient(  # ty: ignore[deprecated]
         model,
         protocol,
         (0, times[-1]),

@@ -13,6 +13,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 from nest.properties import BasicSpecies
 
+from ._deprecation import deprecated
+
 __all__ = ["save_results", "plot_impedance", "plot_transient"]
 _ROW_LIMIT = 1_048_576
 
@@ -67,6 +69,9 @@ def _parameters(name, value):
         yield from _parameters(f"{name}.{key}", item)
 
 
+@deprecated(
+    "nest.eis.save_results is deprecated; there is no replacement in nest.solvers yet."
+)
 def save_results(
     model,
     filename,
@@ -267,6 +272,10 @@ def _save_plot(fig, filename):
     return path
 
 
+@deprecated(
+    "nest.eis.plot_impedance is deprecated; there is no replacement in "
+    "nest.solvers yet (see 3_eis.ipynb for plain matplotlib)."
+)
 def plot_impedance(
     cases, filename, *, experiment=None, imaginary_ylim=None, real_lim=None
 ):
@@ -352,6 +361,10 @@ def _trace(
     return np.interp(x, coordinates, values)
 
 
+@deprecated(
+    "nest.eis.plot_transient is deprecated; there is no replacement in "
+    "nest.solvers yet (see 3_eis.ipynb for plain matplotlib)."
+)
 def plot_transient(
     cases,
     filename,
