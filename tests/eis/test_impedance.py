@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from nest.eis import impedance
+from nest.eis import impedance  # ty: ignore[deprecated]
 
 
 R0 = 1.1e-5  # Ohmic resistance
@@ -35,7 +35,7 @@ def test_current_interrupt_impedance():
     voltage = voltage_before - step * (R0 + RP * (1 - np.exp(-TIME / TAU)))
 
     # Verify that current interrupt EIS matches the analytical impedance.
-    z = impedance(
+    z = impedance(  # ty: ignore[deprecated]
         TIME,
         voltage,
         current,
@@ -55,7 +55,7 @@ def test_voltage_step_impedance():
     current = -step / (R0 + RP) * (1 + RP / R0 * np.exp(-TIME / effective_tau))
 
     # Verify that voltage ramp EIS matches the same analytical impedance.
-    z = impedance(
+    z = impedance(  # ty: ignore[deprecated]
         TIME,
         voltage,
         current,

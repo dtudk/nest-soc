@@ -8,15 +8,20 @@ from scipy.optimize import OptimizeResult, root
 
 from nest.constants import F, R
 
-from .model import Model
+from .model import Model  # ty: ignore[deprecated]
 from .protocol import _Protocol
-from .circuit import ExternalCircuit
+from .circuit import ExternalCircuit  # ty: ignore[deprecated]
+from ._deprecation import deprecated
 
 __all__ = ["solve_steady", "solve_transient"]
 
 
+@deprecated(
+    "nest.eis.solve_steady is deprecated; use "
+    "nest.solvers.steadystate.SteadyStateSolver instead."
+)
 def solve_steady(
-    model: Model,
+    model: Model,  # ty: ignore[deprecated]
     voltage: float,
     initial_state: np.ndarray | None = None,
     tol: float = 1e-7,
@@ -124,15 +129,19 @@ def solve_steady(
     return solution
 
 
+@deprecated(
+    "nest.eis.solve_transient is deprecated; use "
+    "nest.solvers.time_integrator.TransientSolver instead."
+)
 def solve_transient(
-    model: Model,
+    model: Model,  # ty: ignore[deprecated]
     protocol: _Protocol,
     t_span: tuple[float, float],
     initial_state: np.ndarray | None = None,
     t_eval: np.ndarray | None = None,
     rtol: float = 1e-5,
     atol: float = 1e-7,
-    circuit: ExternalCircuit | None = None,
+    circuit: ExternalCircuit | None = None,  # ty: ignore[deprecated]
     source_voltage: float = 0.0,
 ):
     """Integrate the cell response using BDF.

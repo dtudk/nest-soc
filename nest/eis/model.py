@@ -9,6 +9,8 @@ from nest.cell import Cell
 from nest.constants import R
 from nest.layers import interface_flux
 
+from ._deprecation import deprecated
+
 __all__ = ["Model"]
 
 
@@ -55,6 +57,10 @@ class _Grid:
         )
 
 
+@deprecated(
+    "nest.eis.Model is deprecated; use Cell with "
+    "nest.solvers.steadystate.SteadyStateSolver instead."
+)
 class Model:
     """Cell equations for steady and transient solvers.
 

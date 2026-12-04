@@ -5,7 +5,7 @@ import pytest
 from conftest import make_resolved_cell
 
 from nest.cell import Cell
-from nest.eis import Model, solve_steady
+from nest.eis import Model, solve_steady  # ty: ignore[deprecated]
 from nest.solvers.steadystate import SteadyStateSolver
 
 
@@ -71,8 +71,8 @@ def test_matches_eis_steady_solver(resolved_cell, make_boundary):
     boundary.V = _ocv(resolved_cell, boundary) - 0.05
     result = SteadyStateSolver().solve(resolved_cell, boundary, "voltage")
 
-    model = Model(resolved_cell, boundary, n_x=4, n_zf=2, n_za=2, n_zs=2)
-    reference = solve_steady(model, boundary.V)
+    model = Model(resolved_cell, boundary, n_x=4, n_zf=2, n_za=2, n_zs=2)  # ty: ignore[deprecated]
+    reference = solve_steady(model, boundary.V)  # ty: ignore[deprecated]
 
     np.testing.assert_allclose(result.cell_state.to_vector(), reference.x, rtol=1e-6)
 

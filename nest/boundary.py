@@ -27,10 +27,10 @@ class BoundaryData:
 
     Parameters
     ----------
-    V : float
-        voltage (fix or guess) [V]
-    j : float
-        current density (fix or guess) [A/m^2]
+    V : float or numpy.ndarray
+        voltage (fix or guess) [V]; an array is given at the time points
+    j : float or numpy.ndarray
+        current density (fix or guess) [A/m^2]; an array is given at the time points
     n_fuel : numpy.ndarray
         molar flow rate - fuel [mol/s]
     n_air : numpy.ndarray
@@ -68,8 +68,8 @@ class BoundaryData:
 
     def __init__(
         self,
-        V: float = 1,
-        j: float = 0,
+        V: float | np.ndarray | list = 1,
+        j: float | np.ndarray | list = 0,
         n_fuel: np.ndarray | list = np.zeros(1),
         n_air: np.ndarray | list = np.zeros(1),
         T: float = 25 + 273.15,
@@ -96,8 +96,12 @@ class BoundaryData:
                 raise ValueError(f"an array {name} requires time")
             if np.shape(value) != time.shape:
                 raise ValueError(f"{name} must have the same shape as time")
-        self.V = V
-        self.j = j
+        self.V: float | np.ndarray = (
+            float(np.asarray(V)) if np.ndim(V) == 0 else np.asarray(V, dtype=float)
+        )
+        self.j: float | np.ndarray = (
+            float(np.asarray(j)) if np.ndim(j) == 0 else np.asarray(j, dtype=float)
+        )
         self.time = time
         self.interpolation = interpolation
         self.n_fuel = np.array(n_fuel)

@@ -7,7 +7,7 @@ import numpy as np
 from nest.constants import F, R, P_atm
 from nest.layers import Layer, DustyGas
 from nest.properties import BasicSpecies, Mixture
-from nest.eis import Model
+from nest.eis import Model  # ty: ignore[deprecated]
 
 
 def test_equilibrium(model):
@@ -31,7 +31,7 @@ def test_species_conservation(model):
     support = DustyGas(dp=200e-9, epsilon=0.42, tau=3.5)
     cell = copy(model.cell)
     cell.fuel_support = Layer(delta=model.cell.fuel_support.delta, transport=support)
-    model = Model(
+    model = Model(  # ty: ignore[deprecated]
         cell,
         model.boundary,
         model.n_x,

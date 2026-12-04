@@ -1300,22 +1300,21 @@ class Cell:
                 solutions[i + 4 + len(boundary.n_fuel)][e] = n
             aux = 4 + len(boundary.n_fuel) + len(boundary.n_air)
             # Recording overpotentials (for analysis and degradation modeling)
+            j = float(boundary.j)  # local current density of this element
             kwargs_fuel = {key: value[0] for key, value in kwargs_el.items()}
             solutions[aux][e] = self.electrode_fuel.V(
-                boundary.j,
+                j,
                 boundary.T,
-                self.Ps_fuel(boundary, boundary.j),
+                self.Ps_fuel(boundary, j),
                 **kwargs_fuel,
             )
             kwargs_air = {key: value[1] for key, value in kwargs_el.items()}
             solutions[aux + 1][e] = self.electrode_air.V(
-                boundary.j, boundary.T, self.Ps_air(boundary, boundary.j), **kwargs_air
+                j, boundary.T, self.Ps_air(boundary, j), **kwargs_air
             )
             for i, layer in enumerate(self.electrolyte):
                 kwargs_electro = {key: value[2 + i] for key, value in kwargs_el.items()}
-                solutions[aux + 2 + i][e] = layer.V_ohm(
-                    boundary.j, boundary.T, **kwargs_electro
-                )
+                solutions[aux + 2 + i][e] = layer.V_ohm(j, boundary.T, **kwargs_electro)
 
         return solutions
 

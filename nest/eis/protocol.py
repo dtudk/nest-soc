@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from collections.abc import Callable
 from math import expm1
 
+from ._deprecation import deprecated
+
 __all__ = ["voltage_ramp", "current_interrupt"]
 
 
@@ -21,6 +23,10 @@ class _Protocol:
         return self.value_at_time(t)
 
 
+@deprecated(
+    "nest.eis.voltage_ramp is deprecated; use BoundaryData(V=..., time=...) with "
+    "nest.solvers.time_integrator.TransientSolver instead."
+)
 def voltage_ramp(
     initial: float,
     final: float,
@@ -53,6 +59,11 @@ def voltage_ramp(
     )
 
 
+@deprecated(
+    "nest.eis.current_interrupt is deprecated; use BoundaryData(j=..., time=..., "
+    'interpolation="previous") with nest.solvers.time_integrator.TransientSolver '
+    "instead."
+)
 def current_interrupt(
     current_before: float,
     at: float = 0.0,

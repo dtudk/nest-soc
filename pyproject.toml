@@ -50,6 +50,10 @@ Issues = "https://github.com/dtudk/nest-soc/issues"
 [tool.setuptools.packages.find]
 include = ["nest*"]
 
+[tool.pytest.ini_options]
+# The legacy nest.eis API is deprecated but still tested
+filterwarnings = ["ignore:nest\\.eis:DeprecationWarning"]
+
 [tool.ty.src]
 exclude = ["nest/examples/tutorials/**/*.ipynb"]
 

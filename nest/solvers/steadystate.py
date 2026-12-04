@@ -149,7 +149,7 @@ class SteadyStateSolver(Solver):
             # Voltage that gives the target mean current for the starting state: a
             # converged warm start then needs no iterations
             voltage_guess = self._voltage_for_current(
-                cell, template, boundary.j, T, degradation
+                cell, template, float(boundary.j), T, degradation
             )
             z = np.append(z, voltage_guess / _VOLTAGE_SCALE)
             positive = np.append(positive, False)

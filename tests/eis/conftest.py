@@ -7,7 +7,7 @@ from nest.boundary import BoundaryData
 from nest.cell import Cell, ChannelGeometry
 from nest.layers import ButlerVolmer, Conductivity, Layer, DustyGas
 from nest.properties import BasicSpecies, Mixture
-from nest.eis import Model
+from nest.eis import Model  # ty: ignore[deprecated]
 
 
 @pytest.fixture
@@ -56,4 +56,4 @@ def model():
         fuel_support=Layer(delta=300e-6, transport=transport),
     )
     boundary = BoundaryData(n_fuel=[2e-5, 3e-5], n_air=[1e-5, 4e-5], T=1000)
-    return Model(cell, boundary, n_x=8, n_zf=4, n_za=3, n_zs=2)
+    return Model(cell, boundary, n_x=8, n_zf=4, n_za=3, n_zs=2)  # ty: ignore[deprecated]
