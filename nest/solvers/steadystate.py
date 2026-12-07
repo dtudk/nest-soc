@@ -119,7 +119,7 @@ class SteadyStateSolver(Solver):
         self.xtol = xtol
         self.maxiter = maxiter
         self.reuse_jacobian = reuse_jacobian
-        # Jacobians by (cell id, mode, number of unknowns), oldest first
+        # Jacobians by (cell id, mode, number of unknowns, energy_balance), oldest first
         self._jacobians: dict[tuple, _NewtonJacobian] = {}
 
     def _cached_jacobian(self, key: tuple) -> _NewtonJacobian:
@@ -177,8 +177,21 @@ class SteadyStateSolver(Solver):
         """
         if mode not in ("voltage", "current"):
             raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
+        if cell.energy_balance and mode == "current":
+            # The voltage drives the heat of every element at once, which makes a
+            # joint Newton in (state, V) fragile: iterate on V with voltage solves,
+            # from a state with the heat switched on in steps when starting cold.
+            # boundary.V is the voltage guess (that of initial_state, if known)
+            guess = copy.copy(boundary)
+            if initial_state is None:
+                initial_state, guess.V = self._energy_balance_start(
+                    cell, boundary, mode, degradation
+                )
+            return self._solve_current_by_voltage(
+                cell, guess, initial_state, degradation
+            )
         if cell.energy_balance and initial_state is None:
-            initial_state = self._energy_balance_start(
+            initial_state, _ = self._energy_balance_start(
                 cell, boundary, mode, degradation
             )
         T = float(boundary.T)
@@ -228,7 +241,9 @@ class SteadyStateSolver(Solver):
             z = np.append(z, voltage_guess / _VOLTAGE_SCALE)
             positive = np.append(positive, False)
 
-        jacobian = self._cached_jacobian((id(cell), mode, z.size))
+        # energy_balance adds couplings (each element's temperature depends on the
+        # upstream elements), so it must not reuse the isothermal sparsity
+        jacobian = self._cached_jacobian((id(cell), mode, z.size, cell.energy_balance))
         z, max_residual, iterations = self._newton(residual, z, positive, jacobian)
 
         state, voltage = unpack(z)
@@ -240,6 +255,86 @@ class SteadyStateSolver(Solver):
             iterations=iterations,
         )
 
+    def _solve_current_by_voltage(
+        self,
+        cell: Cell,
+        boundary: BoundaryData,
+        initial_state: CellState,
+        degradation: np.ndarray | None,
+        maxiter: int = 30,
+        max_step: float = 0.05,
+        max_backoffs: int = 8,
+    ) -> SteadyStateResult:
+        r"""
+        Current-mode steady state of a cell with energy_balance, by a secant
+        iteration on the voltage around voltage-mode solves (as the lumped model).
+
+        The iteration starts at boundary.V, the voltage guess (the voltage of
+        initial_state, when it is known); each voltage solve starts from the last
+        state. Far above the thermoneutral voltage, a fixed voltage can have no
+        steady state (the heat raises the current): a voltage step is at most
+        max_step [V], and a voltage whose solve fails is moved halfway back to the
+        last one that converged.
+
+        Returns
+        -------
+        SteadyStateResult
+            Steady state at the voltage that carries boundary.j; iterations is the
+            total number of Newton iterations.
+
+        Raises
+        ------
+        RuntimeError
+            If the mean current does not reach boundary.j within maxiter voltages.
+
+        Notes
+        -----
+        .. math:: V_{k+1} = V_k - \left(\bar{j}(V_k) - j\right) \frac{V_k - V_{k-1}}{\bar{j}(V_k) - \bar{j}(V_{k-1})}
+
+        """
+        target = float(boundary.j)
+        tolerance = self.tol + 1e-9 * abs(target)
+        state = initial_state
+        voltage = float(boundary.V)
+
+        operating_point = copy.copy(boundary)
+        iterations = backoffs = 0
+        previous: tuple[float, float] | None = None
+        for _ in range(maxiter):
+            operating_point.V = voltage
+            try:
+                result = self.solve(
+                    cell,
+                    operating_point,
+                    "voltage",
+                    initial_state=state,
+                    degradation=degradation,
+                )
+            except RuntimeError:
+                backoffs += 1
+                if previous is None or backoffs > max_backoffs:
+                    raise
+                voltage = 0.5 * (voltage + previous[0])
+                continue
+            iterations += result.iterations
+            state = result.cell_state
+            error = float(np.mean(result.current_density)) - target
+            if abs(error) <= tolerance:
+                result.iterations = iterations
+                return result
+            if previous is None or previous[1] == error:
+                # First step: the ohmic slope dj/dV = -1/R (the true slope is smaller)
+                resistance = np.mean(cell.resistance(float(boundary.T), degradation))
+                step = -error * resistance
+            else:
+                step = error * (voltage - previous[0]) / (error - previous[1])
+            previous = (voltage, error)
+            voltage -= float(np.clip(step, -max_step, max_step))
+        raise RuntimeError(
+            "Steady solver with energy_balance did not reach the mean current "
+            f"{target:.6g} A/m^2 in {maxiter} voltages"
+        )
+
     def _energy_balance_start(
         self,
         cell: Cell,
@@ -247,20 +342,22 @@ class SteadyStateSolver(Solver):
         mode: str,
         degradation: np.ndarray | None,
         min_step: float = 1 / 64,
-    ) -> CellState:
+    ) -> tuple[CellState, float]:
         r"""
         Starting state for a cell with energy_balance, by continuation in the heat.
 
         The default guess has unbalanced currents, which would heat the cell far
         off. Starting from the isothermal steady state, the heat of the energy
         balance is switched on in steps (Cell._heat_scale from 0 to 1), each solved
-        from the last; a step that fails is halved.
+        from the last state (and, in current mode, from its voltage); a step that
+        fails is halved.
 
         Returns
         -------
         CellState
-            Steady state with the full heat (or the last isothermal-start state, if
-            the first full step already converged).
+            Steady state with the full heat.
+        float
+            Its voltage [V].
 
         Raises
         ------
@@ -274,20 +371,23 @@ class SteadyStateSolver(Solver):
         """
         stepped = copy.copy(cell)
         stepped.energy_balance = False
-        state = self.solve(stepped, boundary, mode, degradation=degradation).cell_state
+        point = copy.copy(boundary)  # carries the last voltage as the next guess
+        result = self.solve(stepped, point, mode, degradation=degradation)
+        state, point.V = result.cell_state, result.voltage
         stepped.energy_balance = True
         scale, step = 0.0, 1.0
         while scale < 1.0:
             trial = min(1.0, scale + step)
             stepped._heat_scale = trial
             try:
-                state = self.solve(
+                result = self.solve(
                     stepped,
-                    boundary,
+                    point,
                     mode,
                     initial_state=state,
                     degradation=degradation,
-                ).cell_state
+                )
+                state, point.V = result.cell_state, result.voltage
             except RuntimeError:
                 step /= 2
                 if step < min_step:
@@ -297,7 +397,7 @@ class SteadyStateSolver(Solver):
                     ) from None
                 continue
             scale = trial
-        return state
+        return state, float(point.V)
 
     def initial_state(
         self, cell: Cell, boundary: BoundaryData, current_density: float = 0.0

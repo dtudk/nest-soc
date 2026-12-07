@@ -512,6 +512,9 @@ class AsymptoticSolver(TimeSolver):
         self._state: CellState | None = (
             None  # last steady state, to warm-start the next
         )
+        self._voltage: float | None = (
+            None  # its voltage, the next guess in current mode
+        )
 
     def solve(
         self,
@@ -557,6 +560,8 @@ class AsymptoticSolver(TimeSolver):
             raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
         time = np.asarray(time, dtype=float)
         self._state = initial_state
+        # A given initial state comes with boundary.V as its voltage guess
+        self._voltage = None if initial_state is None else float(boundary.V)
         solution = self._integrate(
             time,
             cell.initial_degradation(),
@@ -631,9 +636,12 @@ class AsymptoticSolver(TimeSolver):
 
         """
         operating_point = copy.copy(boundary)
+        warm = copy.copy(boundary)
+        if mode == "current" and self._voltage is not None:
+            warm.V = self._voltage  # boundary.V is only a guess in current mode
         try:
             result = self.steady_solver.solve(
-                cell, operating_point, mode, initial_state=self._state, degradation=y
+                cell, warm, mode, initial_state=self._state, degradation=y
             )
         except RuntimeError:
             if self._state is None:
@@ -642,7 +650,7 @@ class AsymptoticSolver(TimeSolver):
             result = self.steady_solver.solve(
                 cell, operating_point, mode, degradation=y
             )
-        self._state = result.cell_state
+        self._state, self._voltage = result.cell_state, float(result.voltage)
         operating_point.V = float(result.voltage)
         operating_point.j = float(np.mean(result.current_density))
         return result, operating_point

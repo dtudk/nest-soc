@@ -154,6 +154,42 @@ def test_matches_lumped_energy_balance(air_factor):
     )
 
 
+def test_isothermal_and_heated_solves_keep_separate_jacobians():
+    """The energy balance couples each element to the upstream ones: a solver that
+    first solved the cell isothermally must not reuse that Jacobian pattern."""
+    resolved = make_tutorial_cell(False)
+    solver = SteadyStateSolver()
+    solver.solve(resolved, cooled_conditions(V=0.75))
+    resolved.energy_balance = True
+    heated = solver.solve(resolved, cooled_conditions(V=0.75))
+    keys = [key[-1] for key in solver._jacobians if key[0] == id(resolved)]
+    assert sorted(keys) == [False, True]
+
+    fresh = SteadyStateSolver().solve(
+        resolved_cell_with_energy_balance(), cooled_conditions(V=0.75)
+    )
+    np.testing.assert_allclose(heated.current_density, fresh.current_density, rtol=1e-6)
+
+
+def test_current_mode_warm_start_from_a_poor_voltage_guess():
+    """
+    Current mode with the energy balance iterates on the voltage from boundary.V;
+    a guess far from the answer is reached in limited voltage steps.
+    """
+    resolved = resolved_cell_with_energy_balance()
+    conditions = cooled_conditions(V=0.75)
+    start = SteadyStateSolver().solve(resolved, conditions, "voltage")
+    target = float(np.mean(start.current_density))
+
+    conditions.j = target
+    conditions.V = 0.95  # 200 mV off
+    result = SteadyStateSolver().solve(
+        resolved, conditions, "current", initial_state=start.cell_state
+    )
+    assert np.mean(result.current_density) == pytest.approx(target, rel=1e-6)
+    assert result.voltage == pytest.approx(0.75, abs=1e-6)
+
+
 def test_current_mode(make_boundary):
     resolved = resolved_cell_with_energy_balance()
     conditions = cooled_conditions(V=0.75)
