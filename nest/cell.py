@@ -179,7 +179,9 @@ class CellState:
     fuel_pore_concentrations, air_pore_concentrations : np.ndarray
         Electrode gas [mol/m^3], shaped (n_s, n_z, n_x).
     fuel_electrode_potentials, air_electrode_potentials : np.ndarray
-        Electronic-minus-ionic potential [V], shaped (n_z, n_x).
+        Electronic-minus-ionic potential [V], shaped (n_p, n_x), on the element
+        faces across the electrode (Layer.potential_nodes): row 0 and row -1 are the
+        electrode faces, psi_f[-1] and psi_a[0] those at the electrolyte.
     support_pore_concentrations : np.ndarray
         Support gas [mol/m^3], shaped (n_s, n_zs, n_x).
 
@@ -302,8 +304,9 @@ class Grid:
     n_zs : int
         Gas nodes across the fuel support (0 without support).
     n_pf, n_pa : int, optional
-        Potential nodes across the fuel and air electrodes; default n_zf and n_za
-        (1 for an infinite ionic conductivity, see Layer.potential_elements).
+        Potential nodes across the fuel and air electrodes, on the element faces;
+        default n_zf + 1 and n_za + 1 (1 for an infinite ionic conductivity, see
+        Layer.potential_nodes).
 
     """
 
@@ -315,8 +318,8 @@ class Grid:
     n_pa: int | None = None
 
     def __post_init__(self):
-        self.n_pf = self.n_zf if self.n_pf is None else self.n_pf
-        self.n_pa = self.n_za if self.n_pa is None else self.n_pa
+        self.n_pf = self.n_zf + 1 if self.n_pf is None else self.n_pf
+        self.n_pa = self.n_za + 1 if self.n_pa is None else self.n_pa
 
     def unpack(self) -> tuple[int, ...]:
         return (self.n_zf, self.n_za, self.n_x)
@@ -374,7 +377,11 @@ class Cell:
     The resolved model handles the special case of an infinite ionic conductivity in
     an electrode (Conductivity(sigma0=np.inf), the default, as in the lumped model):
     the electrode potential is then uniform across the thickness, with one node per
-    element (Layer.potential_elements), while the gas in the pores stays resolved.
+    element (Layer.potential_nodes), while the gas in the pores stays resolved.
+    With a finite conductivity the potential nodes sit on the element faces across
+    the electrode (vertex-centred), the outer ones on the electrode faces, while the
+    gas nodes sit at the element centres; Cell.resistance is then the electrolyte
+    alone.
     Area-based kinetics (gamma) without tpb_density are spread evenly over the
     thickness, so electrodes defined as for the lumped model can be used directly.
 
@@ -425,8 +432,8 @@ class Cell:
             self.electrode_air.elements,
             self.elements,
             0 if self.fuel_support is None else self.fuel_support.elements,
-            n_pf=self.electrode_fuel.potential_elements,
-            n_pa=self.electrode_air.potential_elements,
+            n_pf=self.electrode_fuel.potential_nodes,
+            n_pa=self.electrode_air.potential_nodes,
         )
 
     def V_nernst(self, T: float, Ps_fuel: np.ndarray, Ps_air: np.ndarray) -> float:
@@ -494,8 +501,11 @@ class Cell:
         self, temperature: float | np.ndarray, degradation: np.ndarray | None = None
     ) -> float | np.ndarray:
         r"""
-        Ohmic area-specific resistance between the electrode potential nodes
-        closest to the electrolyte [ohm m^2].
+        Ohmic area-specific resistance of the electrolyte layers [ohm m^2].
+
+        The electrode potential nodes next to the electrolyte sit on its faces
+        (Layer.potential_nodes), so the ionic resistance of the electrodes stays in
+        their charge balances.
 
         Parameters
         ----------
@@ -513,18 +523,13 @@ class Cell:
 
         Notes
         -----
-        .. math:: R = \frac{\Delta z_f}{2\sigma_f} + \sum_k \frac{\delta_k}{\sigma_k} + \frac{\Delta z_a}{2\sigma_a}
+        .. math:: R = \sum_k \frac{\delta_k}{\sigma_k}
         """
-        fuel, air = self.electrode_fuel, self.electrode_air
         ohm_deg = self.degradation_by_layer(degradation)["electrolyte"]
-        # Half of one grid cell in each electrode, plus every electrolyte layer.
-        half_cell_fuel = fuel.asr(temperature) / (2 * fuel.elements)
-        half_cell_air = air.asr(temperature) / (2 * air.elements)
-        electrolyte = sum(
+        return sum(
             layer.asr(temperature) if m is None else layer.asr(temperature, ohm_deg=m)
             for layer, m in zip(self.electrolyte, ohm_deg)
         )
-        return half_cell_fuel + electrolyte + half_cell_air
 
     def current_density(
         self, state: CellState | np.ndarray, voltage: float, temperature: float
@@ -1082,8 +1087,8 @@ class Cell:
         Same rate equations and vector layout as the lumped Cell.advance_time_step
         (integrated by Cell.solve_for_time), with the layer conditions taken from the
         resolved state instead of the lumped solution: in each element, the electrode
-        overpotential and the reaction-site gas are those of the node next to the
-        electrolyte, and the electrolyte voltage is its ohmic drop.
+        overpotential is that of the potential node on the electrolyte face, with the
+        gas of the pore node next to it, and the electrolyte voltage is its ohmic drop.
 
         Parameters
         ----------
@@ -1130,7 +1135,7 @@ class Cell:
         # Reaction-site gas: pores of the node next to the electrolyte, shaped (n_s, n_x)
         Ps_fuel_site = R * T * state.fuel_pore_concentrations[:, -1]
         Ps_air_site = R * T * state.air_pore_concentrations[:, 0]
-        # Activation overpotentials of those nodes, with the sign of Layer.V
+        # Activation overpotentials on the electrolyte faces, with the sign of Layer.V
         # (positive in fuel-cell operation)
         eta_fuel = state.fuel_electrode_potentials[-1] - fuel.kinetic.V_nernst_half(
             T, Ps_fuel_site

@@ -65,6 +65,7 @@ def solve_steady(
     y_scales = (0.1, 0.1, c_ref_f, c_ref_a, c_ref_f, c_ref_a, c_ref_f)
     y_scale = np.repeat(y_scales, [field.size for field in state_fields])
 
+    # Charge: C_vol * element thickness (the end potential nodes hold half of it)
     flux_scales = (
         model.cell.electrode_fuel.capacitance_volumetric * model.grid.dz_fuel,
         model.cell.electrode_air.capacitance_volumetric * model.grid.dz_air,

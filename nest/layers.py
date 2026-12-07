@@ -47,6 +47,45 @@ def _elementwise(function, m):
     )
 
 
+def _vertex_weights(n_nodes: int, n_z: int) -> np.ndarray:
+    r"""
+    Linear interpolation from the potential nodes to the gas nodes of a layer.
+
+    Parameters
+    ----------
+    n_nodes : int
+        Potential nodes: 1 (uniform potential), or the faces of n_nodes - 1 equal
+        elements across the layer.
+    n_z : int
+        Gas nodes, at the centres of n_z equal cells; a multiple of n_nodes - 1.
+
+    Returns
+    -------
+    numpy.ndarray
+        Weights, shaped (n_z, n_nodes); each row sums to 1.
+
+    Notes
+    -----
+    .. math:: \psi(z_j) = (1 - t_j)\,\psi_k + t_j\,\psi_{k+1}
+
+    """
+    if n_nodes == 1:
+        return np.ones((n_z, 1))
+    elements = n_nodes - 1
+    if n_z % elements:
+        raise ValueError(
+            f"{n_z} gas nodes cannot be split over {elements} potential elements"
+        )
+    per_element = n_z // elements
+    gas = np.arange(n_z)
+    element = gas // per_element
+    t = (gas % per_element + 0.5) / per_element
+    weights = np.zeros((n_z, n_nodes))
+    weights[gas, element] = 1 - t
+    weights[gas, element + 1] = t
+    return weights
+
+
 class Conductivity:
     """
     Generic conductivity model.
@@ -149,13 +188,14 @@ class Layer:
     @property
     def potential_elements(self) -> int:
         """
-        Number of potential nodes across the layer in the resolved cell model.
+        Number of potential elements across the layer in the resolved cell model.
 
         Returns
         -------
         int
             1 for an infinite ionic conductivity (uniform potential across the layer),
-            otherwise elements.
+            otherwise elements; the potential nodes sit on their faces
+            (potential_nodes).
 
         Notes
         -----
@@ -167,6 +207,45 @@ class Layer:
 
         """
         return 1 if np.isinf(self.conductivity.sigma0) else self.elements
+
+    @property
+    def potential_nodes(self) -> int:
+        """
+        Number of potential nodes across the layer in the resolved cell model.
+
+        Returns
+        -------
+        int
+            1 for an infinite ionic conductivity (uniform potential across the layer),
+            otherwise potential_elements + 1: the nodes sit on the element faces, the
+            first and last on the layer faces.
+
+        """
+        return 1 if np.isinf(self.conductivity.sigma0) else self.potential_elements + 1
+
+    def potential_at_gas_nodes(self, potential: np.ndarray, n_z: int) -> np.ndarray:
+        r"""
+        Potential at the gas nodes (cell centres), from the potential nodes.
+
+        Parameters
+        ----------
+        potential : numpy.ndarray
+            Electronic-minus-ionic potential [V], shaped (n_nodes, ...); see
+            charge_balance.
+        n_z : int
+            Number of gas nodes across the layer.
+
+        Returns
+        -------
+        numpy.ndarray
+            Potential [V], shaped (n_z, ...).
+
+        Notes
+        -----
+        .. math:: \psi(z_j) = (1 - t_j)\,\psi_k + t_j\,\psi_{k+1}
+
+        """
+        return np.tensordot(_vertex_weights(potential.shape[0], n_z), potential, 1)
 
     def porous_transport(self) -> PorousTransport:
         """
@@ -340,17 +419,21 @@ class Layer:
         Parameters
         ----------
         potential : numpy.ndarray
-            Electronic-minus-ionic potential [V], shaped (n_p, n_x); n_p may be smaller
-            than the gas nodes n_z (e.g. 1 for an infinite ionic conductivity), each
-            potential node then covering n_z / n_p gas nodes.
+            Electronic-minus-ionic potential [V], shaped (n_nodes, n_x). With
+            n_nodes > 1 the nodes sit on the faces of n_nodes - 1 equal elements
+            (vertex-centred), the first and last on the layer faces, each element
+            covering n_z / (n_nodes - 1) gas nodes; the end nodes hold half an element.
+            One node (infinite ionic conductivity) is uniform across the layer.
         concentrations : numpy.ndarray
-            Species concentrations [mol/m^3], shaped (n_s, n_z, n_x).
+            Species concentrations [mol/m^3], shaped (n_s, n_z, n_x), at the gas
+            nodes (cell centres).
         T : float or numpy.ndarray
             Temperature [K]; an array gives one per element, shaped (n_x,).
         sign : int
             Sign of the equilibrium potential: +1 for the fuel electrode, -1 for the air electrode.
         start_current, end_current : float or numpy.ndarray, optional
-            Ionic current densities at the first and last faces [A/m^2].
+            Ionic current densities entering at the first face and leaving at the
+            last face [A/m^2]; they act on the end nodes, which sit on those faces.
         pol_deg : float or numpy.ndarray, optional
             Material variable for polarization degradation, shaped (n_x,); see i_F_vol.
         pol_factor : float or numpy.ndarray, optional
@@ -359,7 +442,7 @@ class Layer:
         Returns
         -------
         potential_rate : numpy.ndarray
-            Potential derivatives [V/s], shaped (n_p, n_x).
+            Potential derivatives [V/s], shaped (n_nodes, n_x).
         species_source : numpy.ndarray
             Faradaic species source [mol/(m^3 s)], shaped (n_s, n_z, n_x).
 
@@ -371,32 +454,37 @@ class Layer:
         capacitance = (
             1.0 if self.capacitance_volumetric is None else self.capacitance_volumetric
         )
-        n_p, n_z = potential.shape[0], concentrations.shape[1]
-        if n_z % n_p:
-            raise ValueError(
-                f"{n_z} gas nodes cannot be split over {n_p} potential nodes"
-            )
-        spacing = self.delta / n_p
+        n_nodes, n_z = potential.shape[0], concentrations.shape[1]
+        weights = _vertex_weights(n_nodes, n_z)
         pressures = R * T * concentrations
 
-        # Each potential node sets the potential of the gas nodes it covers
-        potential_gas = np.repeat(potential, n_z // n_p, axis=0)
-        overpotential = potential_gas - sign * self.kinetic.V_nernst_half(T, pressures)
+        # Reaction at the gas nodes, at the potential interpolated between the nodes;
+        # each node takes the reaction of its gas nodes with the same weights
+        overpotential = np.tensordot(weights, potential, 1) - sign * (
+            self.kinetic.V_nernst_half(T, pressures)
+        )
         reaction_current = self.i_F_vol(
             overpotential, T, pressures, pol_deg=pol_deg, pol_factor=pol_factor
         )
-        reaction_per_node = reaction_current.reshape(
-            (n_p, n_z // n_p) + reaction_current.shape[1:]
-        ).mean(axis=1)
+        reaction_per_node = np.tensordot(weights.T, reaction_current, 1) * (
+            self.delta / n_z
+        )
 
-        ionic_current = np.empty((n_p + 1,) + potential.shape[1:])
+        # Control volume of each node: one element, half of one at the layer faces
+        spacing = self.delta / max(n_nodes - 1, 1)
+        volume = np.full(n_nodes, spacing)
+        if n_nodes > 1:
+            volume[[0, -1]] = spacing / 2
+        volume = volume.reshape((n_nodes,) + (1,) * (potential.ndim - 1))
+
+        ionic_current = np.empty((n_nodes + 1,) + potential.shape[1:])
         ionic_current[0], ionic_current[-1] = start_current, end_current
-        if n_p > 1:
+        if n_nodes > 1:
             ionic_current[1:-1] = (
                 self.conductivity.sigma(T) * np.diff(potential, axis=0) / spacing
             )
         potential_rate = (
-            np.diff(ionic_current, axis=0) / spacing - reaction_per_node
+            (np.diff(ionic_current, axis=0) - reaction_per_node) / volume
         ) / capacitance
         species_source = np.moveaxis(
             self.kinetic.mol_flux(reaction_current[..., None]), -1, 0

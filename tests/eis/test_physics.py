@@ -48,13 +48,16 @@ def test_species_conservation(model):
     c_pf[0, 0] *= 1.05
     c_pa[0, -1] *= 1.05
 
-    # No faradaic sources to test gas transport alone.
-    psi_f[:] = model.cell.electrode_fuel.kinetic.V_nernst_half(
-        model.T, R * model.T * c_pf
-    )
-    psi_a[:] = -model.cell.electrode_air.kinetic.V_nernst_half(
-        model.T, R * model.T * c_pa
-    )
+    # No faradaic sources to test gas transport alone: face potentials whose
+    # interpolation to the gas nodes is the local Nernst potential.
+    for psi, electrode, c, sign in (
+        (psi_f, model.cell.electrode_fuel, c_pf, 1),
+        (psi_a, model.cell.electrode_air, c_pa, -1),
+    ):
+        nernst = sign * electrode.kinetic.V_nernst_half(model.T, R * model.T * c)
+        to_gas = electrode.potential_at_gas_nodes(np.eye(psi.shape[0]), c.shape[1])
+        psi[:] = np.linalg.lstsq(to_gas, nernst, rcond=None)[0]
+        np.testing.assert_allclose(to_gas @ psi, nernst, atol=1e-12)
 
     voltage = model.voltage_for_current(state)
     _, _, dc_pf, dc_pa, dc_cf, dc_ca, dc_ps, *_ = model.unpack_state(
@@ -125,6 +128,10 @@ def test_stoichiometry(model):
     dpsi_f, dpsi_a, dc_pf, dc_pa, *_ = model.unpack_state(
         model.time_derivatives(0, state, voltage)
     )
+
+    # Potential rates at the gas nodes, to compare with their species rates.
+    dpsi_f = model.cell.electrode_fuel.potential_at_gas_nodes(dpsi_f, model.n_zf)
+    dpsi_a = model.cell.electrode_air.potential_at_gas_nodes(dpsi_a, model.n_za)
 
     # Fuel electrode: H2 and H2O have opposite production rates.
     expected_h2 = (

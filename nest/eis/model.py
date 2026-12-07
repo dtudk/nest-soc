@@ -139,16 +139,10 @@ class Model:
         self.sigma_f = float(fuel.conductivity.sigma(self.T))
         self.sigma_a = float(air.conductivity.sigma(self.T))
 
-        self.resistance = (
-            self.grid.dz_fuel
-            / (2 * self.sigma_f)  # half of one grid cell in fuel electrode
-            + sum(
-                layer.delta
-                / layer.conductivity.sigma(self.T)  # sum of all electrolyte layers
-                for layer in cell.electrolyte
-            )
-            + self.grid.dz_air
-            / (2 * self.sigma_a)  # half of one grid cell in air electrode
+        # Electrolyte layers only: the potential nodes next to the electrolyte sit on
+        # its faces (vertex-centred, Layer.charge_balance)
+        self.resistance = sum(
+            layer.delta / layer.conductivity.sigma(self.T) for layer in cell.electrolyte
         )
 
         self.c_in_f, self.u_in_f = self._inlet_conditions(
@@ -158,8 +152,8 @@ class Model:
             boundary.n_air, self.air_pressure, self.air_channel
         )
         self._shapes = (
-            (n_zf, n_x),
-            (n_za, n_x),  # Electrode potentials
+            (n_zf + 1, n_x),
+            (n_za + 1, n_x),  # Electrode potentials, on the element faces
             (2, n_zf, n_x),
             (2, n_za, n_x),  # Electrode concentrations
             (2, n_x),
@@ -222,7 +216,8 @@ class Model:
         Returns
         -------
         psi_f, psi_a : ndarray
-            Electronic-minus-ionic potential [V], shaped (n_zf, n_x) and (n_za, n_x).
+            Electronic-minus-ionic potential [V] on the element faces, shaped
+            (n_zf + 1, n_x) and (n_za + 1, n_x).
         c_pf, c_pa : ndarray
             Electrode gas [mol/m^3], shaped (2, n_zf, n_x) and (2, n_za, n_x).
         c_cf, c_ca : ndarray
@@ -251,11 +246,11 @@ class Model:
         c_ca = np.broadcast_to(self.c_in_a[:, None], self._shapes[5])
         c_ps = np.broadcast_to(self.c_in_f[:, None, None], self._shapes[6])
         psi_f = self.cell.electrode_fuel.kinetic.V_nernst_half(
-            self.T, R * self.T * c_pf
-        )
+            self.T, R * self.T * self.c_in_f[:, None, None]
+        ) * np.ones(self._shapes[0])
         psi_a = -self.cell.electrode_air.kinetic.V_nernst_half(
-            self.T, R * self.T * c_pa
-        )
+            self.T, R * self.T * self.c_in_a[:, None, None]
+        ) * np.ones(self._shapes[1])
         return self.pack_state(psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps)
 
     def current_density(self, y: np.ndarray, voltage: float) -> np.ndarray:
@@ -288,11 +283,13 @@ class Model:
         Returns
         -------
         eta_f, eta_a : ndarray
-            Fuel and air overpotentials [V], shaped (n_zf, n_x) and (n_za, n_x).
-            Electrolyte-adjacent values are eta_f[-1] and eta_a[0].
+            Fuel and air overpotentials [V] at the gas nodes (cell centres), shaped
+            (n_zf, n_x) and (n_za, n_x), with the potential interpolated from the
+            element faces (Layer.potential_at_gas_nodes). Electrolyte-adjacent values
+            are eta_f[-1] and eta_a[0].
 
         """
-        psi_f, psi_a, c_pf, c_pa, *_ = self.unpack_state(y)
+        psi_f, psi_a, c_pf, c_pa, *_ = self.potentials_at_gas_nodes(y)
         eta_f = psi_f - self.cell.electrode_fuel.kinetic.V_nernst_half(
             self.T, R * self.T * c_pf
         )
@@ -300,6 +297,28 @@ class Model:
             self.T, R * self.T * c_pa
         )
         return eta_f, eta_a
+
+    def potentials_at_gas_nodes(self, y: np.ndarray) -> tuple[np.ndarray, ...]:
+        """View the state with the electrode potentials at the gas nodes.
+
+        Parameters
+        ----------
+        y : ndarray
+            State vector in pack_state order.
+
+        Returns
+        -------
+        tuple of ndarray
+            As unpack_state, with psi_f and psi_a interpolated from the element faces
+            to the gas nodes, shaped (n_zf, n_x) and (n_za, n_x).
+
+        """
+        psi_f, psi_a, *rest = self.unpack_state(y)
+        return (
+            self.cell.electrode_fuel.potential_at_gas_nodes(psi_f, self.n_zf),
+            self.cell.electrode_air.potential_at_gas_nodes(psi_a, self.n_za),
+            *rest,
+        )
 
     def voltage_for_current(self, y: np.ndarray, current_density: float = 0.0) -> float:
         """Calculate voltage for a given state and mean current.

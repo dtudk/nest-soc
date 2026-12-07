@@ -104,7 +104,7 @@ class SteadyStateSolver(Solver):
 
     Special case: for an electrode with infinite ionic conductivity
     (Conductivity(sigma0=np.inf)), the solver uses one potential unknown per element
-    instead of one per node across the electrode (Layer.potential_elements). This
+    instead of one per node across the electrode (Layer.potential_nodes). This
     removes the stiff ionic coupling between nodes, which a finite but very large
     conductivity causes, and lets the finite-difference Newton converge robustly.
 
@@ -470,8 +470,8 @@ class SteadyStateSolver(Solver):
             return np.repeat(c[:, None, :], n_z, axis=1)
 
         # Potentials on the potential grid (one node for an infinite ionic conductivity)
-        n_pf = cell.electrode_fuel.potential_elements
-        n_pa = cell.electrode_air.potential_elements
+        n_pf = cell.electrode_fuel.potential_nodes
+        n_pa = cell.electrode_air.potential_nodes
         return CellState(
             fuel_channel_concentrations=c_cf,
             fuel_pore_concentrations=across(c_f, n_zf),
@@ -571,8 +571,9 @@ class SteadyStateSolver(Solver):
             raise ValueError("Steady solver requires fuel_channel and air_channel")
 
         def charge_scale(electrode):
-            # C_vol * potential node thickness; the capacitance cancels in the steady state,
-            # and charge_balance uses 1 F/m^3 when it is not given
+            # C_vol * potential element thickness (the end nodes hold half of it); the
+            # capacitance cancels in the steady state, and charge_balance uses 1 F/m^3
+            # when it is not given
             capacitance = electrode.capacitance_volumetric or 1.0
             return capacitance * electrode.delta / electrode.potential_elements
 

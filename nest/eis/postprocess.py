@@ -150,7 +150,10 @@ def save_results(
         sheets[name] = sheet, count + 1, part
 
     def snapshot(prefix, t, state, voltage):
-        psi_f, psi_a, c_f, c_a, ch_f, ch_a, support = model.unpack_state(state)
+        # Potentials at the gas nodes (z_fuel, z_air), with the overpotentials
+        psi_f, psi_a, c_f, c_a, ch_f, ch_a, support = model.potentials_at_gas_nodes(
+            state
+        )
         eta_f, eta_a = model.overpotentials(state)
         current = model.current_density(state, voltage)
         add(
