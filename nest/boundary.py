@@ -128,7 +128,7 @@ class BoundaryData:
         if self.interpolation == "linear":
             return float(np.interp(t, self.time, value))
         index = np.searchsorted(self.time, t, side="right") - 1
-        return float(value[max(index, 0)])
+        return float(value[max(int(index), 0)])
 
     def V_at(self, t: float) -> float:
         """
