@@ -1,7 +1,7 @@
 """
 Regression: the steady-state solvers reproduce the deprecated lumped model.
 
-The cells are those of nest/examples/tutorials/2_degradation.ipynb. The reference
+The cells are those of examples/tutorials/2_degradation.ipynb. The reference
 values come from the lumped solver (Cell.solve_for_voltage, Cell.solve_for_time), as
 printed by the former lumped version of 2_degradation.ipynb (git history before the
 notebooks were ported); Activity 2 was computed with the same lumped code.

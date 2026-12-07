@@ -1,5 +1,8 @@
 """
-Determines which files are included when importing the whole package.
+Models of solid oxide cells: gas properties, kinetics, porous transport, layers,
+degradation, the spatially resolved cell and its boundary conditions.
+
+The solvers are in the nest.solvers subpackage.
 """
 
 from nest import constants as constants
@@ -10,6 +13,7 @@ from nest import layers as layers
 from nest import cell as cell
 from nest import boundary as boundary
 from nest import degradation as degradation
+from nest import circuit as circuit
 
 __all__ = [
     "constants",
@@ -20,4 +24,5 @@ __all__ = [
     "cell",
     "boundary",
     "degradation",
+    "circuit",
 ]

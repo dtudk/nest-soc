@@ -7,8 +7,14 @@ from enum import Enum
 
 
 class Mode(Enum):
+    """
+    Operating mode of the cell: which electrical quantity is controlled.
+    """
+
     CURRENT = "current"
+    """Galvanostatic: the current density is imposed, the voltage is solved for."""
     VOLTAGE = "voltage"
+    """Potentiostatic: the voltage is imposed, the current density is solved for."""
 
     def __str__(self) -> str:
         return self.value

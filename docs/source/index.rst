@@ -11,7 +11,8 @@ Welcome to nest-soc documentation!
 
 **nest-soc** (next-gen electrochemical system tools) is a Python library for modeling and simulation of solid oxide electrolysis cells.
 
-Check out the :doc:`usage` section for further information.
+Check out the :doc:`usage` section for further information, and the tutorials
+for worked examples.
 
 .. note::
 
@@ -22,4 +23,6 @@ Check out the :doc:`usage` section for further information.
    :caption: Contents:
 
    usage
+   tutorials
+   additional_examples
    development

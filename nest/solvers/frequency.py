@@ -57,7 +57,7 @@ class FrequencyResult(NestResult):
         tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
         tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
     ]:
-        """((f, |Z|), (f, phase)) for a Bode plot."""
+        """((f, abs(Z)), (f, phase)) for a Bode plot."""
         return (self.frequency, self.magnitude), (self.frequency, self.phase)
 
 
