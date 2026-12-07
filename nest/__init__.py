@@ -10,7 +10,6 @@ from nest import layers as layers
 from nest import cell as cell
 from nest import boundary as boundary
 from nest import degradation as degradation
-from nest.problem import Problem
 
 __all__ = [
     "constants",
@@ -21,5 +20,4 @@ __all__ = [
     "cell",
     "boundary",
     "degradation",
-    "Problem",
 ]
