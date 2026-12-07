@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from conftest import FUEL, make_resolved_cell
-from test_tutorial_degradation import AIR, make_conditions, make_tutorial_cell
+from test_tutorial_degradation import make_conditions, make_tutorial_cell
 
 from nest import cell, degradation, layers
 from nest.properties import BasicSpecies
@@ -28,45 +28,43 @@ def cooled_conditions(V, air_factor=10.0):
     return conditions
 
 
-def lumped_twin() -> cell.Cell:
-    """
-    The lumped (deprecated) cell that make_tutorial_cell(False) reproduces.
-
-    Returns
-    -------
-    Cell
-        Lumped cell with energy_balance.
-    """
-    fuel = layers.Layer(
-        delta=1000e-6 + 10e-6,
-        kinetic=layers.ButlerVolmer(
-            FUEL,
-            nu=np.array([-1, 1]),
-            n_e=2,
-            alpha=0.59,
-            beta=1 - 0.59,
-            gamma=1.82527e6,
-            p=np.array([-0.1, 0.33]),
-            theta=1,
-            E_act=1.09 / 8.617333262e-5 * 8.314510,
-        ),
-        transport=layers.BinaryFick(dp=600e-9, epsilon=0.3, tau=2),
-    )
-    air = layers.Layer(
-        delta=32e-6,
-        kinetic=layers.ButlerVolmer(
-            AIR,
-            alpha=0.65,
-            beta=1 - 0.65,
-            gamma=1.51556e8,
-            nu=np.array([-0.5, 0.0]),
-            E_act=1.45 / 8.617333262e-5 * 8.314510,
-            p=np.array([0.22, 0.0]),
-        ),
-        transport=layers.BinaryFick(dp=6e-7, epsilon=0.3, tau=2.8),
-    )
-    resolved = make_tutorial_cell(False)
-    return cell.Cell(16e-4, fuel, resolved.electrolyte, air, energy_balance=True)
+# Former lumped model (Cell.solve_for_voltage with energy_balance, layers as
+# make_tutorial_cell(False)) at 0.75 V, per air_factor of cooled_conditions:
+# temperature at the inlet and each element outlet [K], and mean current [A/m^2]
+LUMPED_ENERGY_BALANCE = {
+    10.0: (
+        [
+            973.15,
+            978.2601526276999,
+            983.4126260952553,
+            988.6144090898272,
+            993.8609761168942,
+            999.1379483942525,
+            1004.4205446438183,
+            1009.6716793548961,
+            1014.8387740230462,
+            1019.8491799891955,
+            1024.6040384014987,
+        ],
+        7030.558562630065,
+    ),
+    1.0: (
+        [
+            973.15,
+            1015.9211982634021,
+            1075.8799154625717,
+            1162.5291545134278,
+            1275.8130740742977,
+            1364.8156593336416,
+            1393.95187701673,
+            1399.4519799693076,
+            1400.3576962576828,
+            1400.5031714659408,
+            1400.5264929746634,
+        ],
+        7001.887945416025,
+    ),
+}
 
 
 def resolved_cell_with_energy_balance() -> cell.Cell:
@@ -126,19 +124,17 @@ def test_without_energy_balance_the_profile_is_the_inlet(make_boundary):
     )
 
 
-# --- Against the deprecated lumped energy balance -----------------------------------
+# --- Against the former lumped energy balance --------------------------------------
 
 
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
 @pytest.mark.parametrize("air_factor", [10.0, 1.0])
 def test_matches_lumped_energy_balance(air_factor):
     """
     Same temperature profile and current as the lumped model: a moderate rise
     (cooling air, ~50 K) and a strong one (~430 K, needs the heat continuation).
     """
-    conditions = cooled_conditions(V=0.75, air_factor=air_factor)
-    lumped = lumped_twin().solve_for_voltage(conditions)  # ty: ignore[deprecated]
-    lumped_faces = np.r_[T_INLET, lumped[2]]  # the lumped T row is each outlet
+    lumped_faces, lumped_current = LUMPED_ENERGY_BALANCE[air_factor]
+    lumped_faces = np.asarray(lumped_faces)
 
     resolved = resolved_cell_with_energy_balance()
     conditions = cooled_conditions(V=0.75, air_factor=air_factor)
@@ -149,9 +145,7 @@ def test_matches_lumped_energy_balance(air_factor):
     np.testing.assert_allclose(faces, lumped_faces, atol=2.0)
     assert faces[-1] == pytest.approx(lumped_faces[-1], abs=0.2)
     # Same current difference as the isothermal comparison (test_tutorial_degradation)
-    assert np.mean(result.current_density) == pytest.approx(
-        np.mean(lumped[1]), rel=3e-3
-    )
+    assert np.mean(result.current_density) == pytest.approx(lumped_current, rel=3e-3)
 
 
 def test_isothermal_and_heated_solves_keep_separate_jacobians():

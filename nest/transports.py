@@ -17,8 +17,9 @@ class PorousTransport(ABC):
     Gas transport through a porous layer (abstract).
 
     Subclasses define the transport law in flux(), used by the resolved cell model.
-    The lumped cell model uses dP_dl(), which by default integrates flux() across the
-    layer; subclasses may override it with a closed form.
+    dP_dl() gives the partial pressures across a whole layer at a given flux (used by
+    Layer.Ps_star); by default it integrates flux(), and subclasses may override it
+    with a closed form.
 
     Parameters
     ----------
@@ -144,9 +145,108 @@ class PorousTransport(ABC):
         return R * T * solution.y[:, -1]
 
 
+def _diffusion_flux(
+    transport: PorousTransport,
+    temperature: float | np.ndarray,
+    gas: Mixture,
+    concentrations: np.ndarray,
+    concentration_gradient: np.ndarray,
+    viscous: bool,
+) -> np.ndarray:
+    r"""
+    Species fluxes from molecular (Stefan-Maxwell) and Knudsen diffusion in series.
+
+    Solves the dusty-gas equations for any number of species at every position;
+    viscous adds the pressure-driven (Darcy) term. The Knudsen term makes the
+    equations invertible: Stefan-Maxwell alone fixes the fluxes only relative to
+    each other.
+
+    Parameters
+    ----------
+    transport : PorousTransport
+        Porous layer (dp, epsilon, tau).
+    temperature : float or numpy.ndarray
+        Temperature [K]; an array gives one per position (broadcast over c.shape[1:]).
+    gas : Mixture
+        Gas mixture.
+    concentrations : numpy.ndarray
+        Species concentrations [mol/m^3], shaped (n_s, ...).
+    concentration_gradient : numpy.ndarray
+        Concentration gradients [mol/m^4], same shape as concentrations.
+    viscous : bool
+        Include the pressure-driven flux (needs the species viscosities).
+
+    Returns
+    -------
+    numpy.ndarray
+        Species molar fluxes [mol/(m^2 s)], shaped (n_s, ...).
+
+    Notes
+    -----
+    .. math:: \frac{N_i}{D_{K,i}} + \sum_{j \neq i} \frac{x_j N_i - x_i N_j}{D_{ij}} = -\frac{d c_i}{dx} - \frac{B_0 c_i}{\mu D_{K,i}} \frac{d p}{dx}
+
+    """
+    T = np.asarray(temperature, dtype=float)
+    c = np.asarray(concentrations, dtype=float)
+    grad_c = np.asarray(concentration_gradient, dtype=float)
+    species = gas.species
+    n = len(species)
+    if c.shape[0] != n:
+        raise ValueError(f"{n} species in the mixture, {c.shape[0]} concentrations")
+
+    # Local gas pressure and mole fractions
+    total = c.sum(axis=0)
+    pressure = R * T * total
+    x = c / total
+
+    # Effective Knudsen [m^2/s] (shaped like c) and molecular diffusivities
+    porosity_factor = transport.epsilon / transport.tau
+    DK = porosity_factor * np.stack(
+        [
+            np.broadcast_to(transport.D_knudsen(T, specie), c.shape[1:])
+            for specie in species
+        ]
+    )
+    inverse_D = np.zeros((n, n) + c.shape[1:])
+    for i in range(n):
+        for j in range(i + 1, n):
+            inverse_D[i, j] = inverse_D[j, i] = 1 / (
+                porosity_factor * gas.D_ij(i, j, T, pressure)
+            )
+
+    driving = -grad_c
+    if viscous:
+        permeability = porosity_factor * transport.dp**2 / 32
+        viscosity = gas.viscosity(T, x)
+        driving = driving - permeability / viscosity * c / DK * (
+            R * T * grad_c.sum(axis=0)
+        )
+
+    # A N = driving: A_ii = 1/D_K,i + sum_j x_j/D_ij, A_ij = -x_i/D_ij
+    A = -x[:, None] * inverse_D
+    diagonal = 1 / DK + np.einsum("ij...,j...->i...", inverse_D, x)
+    A[np.arange(n), np.arange(n)] = diagonal
+    if n == 1:
+        return driving / A[0]
+    if n == 2:
+        # Closed form (Cramer's rule), the common case
+        a, b, c_, d = A[0, 0], A[0, 1], A[1, 0], A[1, 1]
+        determinant = a * d - b * c_
+        return np.stack(
+            (
+                (d * driving[0] - b * driving[1]) / determinant,
+                (a * driving[1] - c_ * driving[0]) / determinant,
+            )
+        )
+    # One n x n solve per position
+    A = np.moveaxis(A, (0, 1), (-2, -1))
+    flux = np.linalg.solve(A, np.moveaxis(driving, 0, -1)[..., None])[..., 0]
+    return np.moveaxis(flux, -1, 0)
+
+
 class DustyGas(PorousTransport):
     r"""
-    Dusty-Gas Model for a binary mixture in a porous layer.
+    Dusty-Gas Model in a porous layer, for any number of species.
 
     .. math::
         \frac{J_{s_i}}{D_{K,i}^{\mathrm{eff}}} + \sum_{j \neq i} \frac{x_j J_{s_i} - x_i J_{s_j}}{D_{ij}^{\mathrm{eff}}} = -\frac{1}{R T} \left( \frac{\mathrm{d} p_i}{\mathrm{d} x} + \frac{B_0 p_i}{\mu D_{K,i}^{\mathrm{eff}}} \frac{\mathrm{d} p}{\mathrm{d} x} \right)
@@ -170,71 +270,31 @@ class DustyGas(PorousTransport):
         concentration_gradient: np.ndarray,
     ) -> np.ndarray:
         """
-        Binary molar fluxes from the Dusty-Gas Model.
+        Molar fluxes from the Dusty-Gas Model.
 
         Parameters
         ----------
         temperature : float
             Temperature [K].
         gas : Mixture
-            Two-species gas mixture.
+            Gas mixture; every species needs a viscosity (Specie.viscosity).
         concentrations : array_like
-            Species concentrations [mol/m^3], shaped (2, ...).
+            Species concentrations [mol/m^3], shaped (n_s, ...).
         concentration_gradient : array_like
             Concentration gradients [mol/m^4], same shape as concentrations.
 
         Returns
         -------
         numpy.ndarray
-            Species molar fluxes [mol/(m^2 s)], shaped (2, ...).
+            Species molar fluxes [mol/(m^2 s)], shaped (n_s, ...).
 
         Notes
         -----
         Accounts for molecular diffusion, Knudsen diffusion, and pressure-driven transport.
 
         """
-        if len(gas.species) != 2:
-            raise ValueError("Dusty-Gas Model requires a binary mixture")
-        # Scalar, or one temperature per position (broadcast over c.shape[1:])
-        T = np.asarray(temperature, dtype=float)
-        c = np.asarray(concentrations, dtype=float)
-        grad_c = np.asarray(concentration_gradient, dtype=float)
-
-        # Local gas pressure and mole fractions.
-        pressure = R * T * c.sum(axis=0)
-        x = c / c.sum(axis=0)
-
-        # Effective molecular and Knudsen diffusivities [m²/s], DK shaped like c.
-        porosity_factor = self.epsilon / self.tau
-        D12 = porosity_factor * gas.D_ij(0, 1, T, pressure)
-        DK = porosity_factor * np.stack(
-            [
-                np.broadcast_to(self.D_knudsen(T, specie), c.shape[1:])
-                for specie in gas.species
-            ]
-        )
-
-        # Gas viscosity [Pa s] and porous permeability [m²].
-        viscosity = gas.viscosity(T, x)
-        permeability = porosity_factor * self.dp**2 / 32
-
-        # Coefficient matrix [[a, b], [c, d]] of the binary dusty-gas equations,
-        # solved in closed form (Cramer's rule) at every position.
-        a = 1 / DK[0] + x[1] / D12
-        b = -x[0] / D12
-        c_ = -x[1] / D12
-        d = 1 / DK[1] + x[0] / D12
-
-        driving = -grad_c - permeability / viscosity * c / DK * (
-            R * T * grad_c.sum(axis=0)
-        )
-
-        determinant = a * d - b * c_
-        return np.stack(
-            (
-                (d * driving[0] - b * driving[1]) / determinant,
-                (a * driving[1] - c_ * driving[0]) / determinant,
-            )
+        return _diffusion_flux(
+            self, temperature, gas, concentrations, concentration_gradient, True
         )
 
 
@@ -242,7 +302,7 @@ class NoTransportLoss(PorousTransport):
     """
     No gas-transport loss: the reaction site sees the gas where it enters the layer.
 
-    Only meaningful for the lumped cell model (dP_dl returns the inlet partial
+    Only meaningful for Layer.Ps_star (dP_dl returns the inlet partial
     pressures); it is what a layer without a transport model uses there.
 
     Parameters
@@ -618,18 +678,37 @@ class StefanMaxwell(PorousTransport):
         concentrations: np.ndarray,
         concentration_gradient: np.ndarray,
     ) -> np.ndarray:
-        """
-        Not available: the resolved cell model needs fluxes from gradients.
+        r"""
+        Molar fluxes from Stefan-Maxwell and Knudsen diffusion, for the resolved model.
 
-        Raises
-        ------
-        NotImplementedError
-            Always. With the symmetric effective diffusivities of D_eff, the
-            Stefan-Maxwell equations give gradients from fluxes (dc_dl) but cannot
-            be inverted for the fluxes of a binary mixture.
+        The pairwise molecular diffusion (Stefan-Maxwell) acts in series with the
+        Knudsen diffusion of each species, as the Dusty-Gas Model without its
+        pressure-driven term; this needs no species viscosities (e.g. CO, CO2). The
+        Knudsen term makes the equations solvable for the fluxes, which
+        Stefan-Maxwell alone gives only relative to each other. D_eff and dc_dl
+        (the lumped form, with Knudsen folded into each pair) are not used.
+
+        Parameters
+        ----------
+        temperature : float
+            Temperature [K].
+        gas : Mixture
+            Gas mixture, any number of species.
+        concentrations : array_like
+            Species concentrations [mol/m^3], shaped (n_s, ...).
+        concentration_gradient : array_like
+            Concentration gradients [mol/m^4], same shape as concentrations.
+
+        Returns
+        -------
+        numpy.ndarray
+            Species molar fluxes [mol/(m^2 s)], shaped (n_s, ...).
+
+        Notes
+        -----
+        .. math:: \frac{N_i}{D_{K,i}} + \sum_{j \neq i} \frac{x_j N_i - x_i N_j}{D_{ij}} = -\frac{d c_i}{dx}
 
         """
-        raise NotImplementedError(
-            "StefanMaxwell cannot give fluxes from gradients, which the resolved cell "
-            "model needs; use DustyGas or BinaryFick."
+        return _diffusion_flux(
+            self, temperature, gas, concentrations, concentration_gradient, False
         )

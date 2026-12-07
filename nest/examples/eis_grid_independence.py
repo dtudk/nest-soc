@@ -1,4 +1,4 @@
-"""grid independence study for the EIS model, at 750 °C and thermoneutral voltage."""
+"""Grid independence study of the resolved cell, at 750 degC and thermoneutral voltage."""
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -7,8 +7,8 @@ from nest.boundary import BoundaryData
 from nest.cell import Cell, ChannelGeometry
 from nest.layers import ButlerVolmer, Conductivity, Layer, DustyGas
 from nest.properties import BasicSpecies, Mixture
-from nest.eis import Model, solve_steady  # ty: ignore[deprecated]
 from nest.constants import R
+from nest.solvers.steadystate import SteadyStateSolver
 
 
 BASE_GRID = dict(n_x=30, n_zf=9, n_za=9, n_zs=3)
@@ -99,9 +99,50 @@ def reference_case():
     return cell, boundary
 
 
+def set_grid(cell, n_x, n_zf, n_za, n_zs):
+    """Set the control volumes along the channel and across each porous layer."""
+    cell.elements = n_x
+    cell.electrode_fuel.elements = n_zf
+    cell.electrode_air.elements = n_za
+    cell.fuel_support.elements = n_zs
+
+
+def overpotentials(cell, state, T):
+    """
+    Activation overpotentials at the gas nodes of both electrodes [V].
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        Fuel and air overpotentials, shaped (n_z, n_x).
+    """
+    result = []
+    for electrode, potential, c, sign in (
+        (
+            cell.electrode_fuel,
+            state.fuel_electrode_potentials,
+            state.fuel_pore_concentrations,
+            1,
+        ),
+        (
+            cell.electrode_air,
+            state.air_electrode_potentials,
+            state.air_pore_concentrations,
+            -1,
+        ),
+    ):
+        result.append(
+            electrode.potential_at_gas_nodes(potential, c.shape[1])
+            - sign * electrode.kinetic.V_nernst_half(T, R * T * c)
+        )
+    return tuple(result)
+
+
 def main():
     cell, boundary = reference_case()
     voltage = 1.285  # [V]
+    boundary.V = voltage
+    solver = SteadyStateSolver()
     rows = []
 
     fig, axes = plt.subplots(2, 2, figsize=(11, 8))
@@ -110,18 +151,21 @@ def main():
         cases = []
         for n in levels:
             grid = BASE_GRID | {parameter: n}
-            model = Model(cell, boundary, **grid)  # ty: ignore[deprecated]
+            set_grid(cell, **grid)
             try:
-                result = solve_steady(model, voltage=voltage, tol=1e-6)  # ty: ignore[deprecated]
+                result = solver.solve(cell, boundary, "voltage")
             except RuntimeError as error:
                 raise RuntimeError(
                     f"Grid {grid}, voltage={voltage} V: {error}"
                 ) from error
-            if not result.success:
-                raise RuntimeError(f"Steady solve failed for {grid}")
 
-            _, _, c_pf, c_pa, c_cf, c_ca, _ = model.unpack_state(result.x)
-            eta_f, eta_a = model.overpotentials(result.x)
+            state = result.cell_state
+            c_pf, c_pa = state.fuel_pore_concentrations, state.air_pore_concentrations
+            c_cf, c_ca = (
+                state.fuel_channel_concentrations,
+                state.air_channel_concentrations,
+            )
+            eta_f, eta_a = overpotentials(cell, state, boundary.T)
 
             # Normalize locally before averaging along the interface.
             x_h2_interface = c_pf[0, -1, :] / c_pf[:, -1, :].sum(axis=0)
@@ -130,7 +174,7 @@ def main():
             x_o2_outlet = c_ca[0, -1] / c_ca[:, -1].sum()
 
             values = {
-                "Current [A/m^2]": np.mean(model.current_density(result.x, voltage)),
+                "Current [A/m^2]": np.mean(result.current_density),
                 "Fuel activation overpotential [V]": np.mean(eta_f),
                 "Air activation overpotential [V]": np.mean(eta_a),
                 "Fuel interface x_H2 [-]": np.mean(x_h2_interface),

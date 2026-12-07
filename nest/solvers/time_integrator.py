@@ -611,7 +611,7 @@ class TransientSolver(TimeSolver):
 
 class AsymptoticSolver(TimeSolver):
     r"""
-    Quasi-steady (asymptotic) degradation solver, as the lumped Cell.solve_for_time.
+    Quasi-steady (asymptotic) degradation solver.
 
     The cell relaxes much faster than its materials degrade, so at every time the
     cell state is the steady state for the current degradation material variables y,
@@ -623,12 +623,11 @@ class AsymptoticSolver(TimeSolver):
     steady_solver : SteadyStateSolver, optional
         Solver for the steady state at each time; defaults to SteadyStateSolver().
     method : str, optional
-        Integration method for scipy.integrate.solve_ivp. Default is "RK23", as in
-        Cell.solve_for_time.
+        Integration method for scipy.integrate.solve_ivp. Default is "RK23".
     rtol : float, optional
-        Relative tolerance. Default is 1e-3 (solve_ivp default, as in Cell.solve_for_time).
+        Relative tolerance. Default is 1e-3 (the solve_ivp default).
     atol : float or np.ndarray, optional
-        Absolute tolerance. Default is 1e-6 (solve_ivp default, as in Cell.solve_for_time).
+        Absolute tolerance. Default is 1e-6 (the solve_ivp default).
 
     Notes
     -----
@@ -688,7 +687,7 @@ class AsymptoticSolver(TimeSolver):
         -------
         TimeResult
             time [h]; solution: material variables y at the output times, shaped
-            (n_t, n_y), in the layout of Cell.solve_for_time (pol_deg, ohm_deg, and the
+            (n_t, n_y), in the layout of Cell.degradation_rate (pol_deg, ohm_deg, and the
             integrated power density [Wh/m^2]); voltage [V], shaped (n_t,);
             current_density [A/m^2], shaped (n_t, n_x); cell_state: steady state at the
             last output time.

@@ -1,11 +1,66 @@
+"""
+Package usage example for predicting the voltage drop due to degradation.
+"""
+
 from time import process_time
 import numpy as np
 import pandas as pd
 from pathlib import Path
 
-from nest import properties, layers, cell, degradation
+from nest import boundary, cell, degradation, layers, properties
+from nest.constants import R
+from nest.solvers.steadystate import SteadyStateSolver
+from nest.solvers.time_integrator import AsymptoticSolver
 
 import matplotlib.pyplot as plt
+
+
+def voltage_losses(cellModel, state, conditions, current_density, y):
+    """
+    Mean ohmic, fuel- and air-electrode activation losses of a steady state [V].
+
+    Parameters
+    ----------
+    cellModel : Cell
+        Cell model.
+    state : CellState
+        Steady state.
+    conditions : BoundaryData
+        Operating point (temperature).
+    current_density : numpy.ndarray
+        Current density of each element [A/m^2].
+    y : numpy.ndarray
+        Degradation material variables.
+
+    Returns
+    -------
+    tuple of float
+        Ohmic, fuel and air losses [V], averaged along the channel; the open-circuit
+        voltage at the reaction sites is the cell voltage plus their sum.
+    """
+    T = conditions.T
+    ohmic = np.mean(current_density * cellModel.resistance(T, y))
+    losses = []
+    for electrode, potential, c, sign in (
+        (
+            cellModel.electrode_fuel,
+            state.fuel_electrode_potentials,
+            state.fuel_pore_concentrations,
+            1,
+        ),
+        (
+            cellModel.electrode_air,
+            state.air_electrode_potentials,
+            state.air_pore_concentrations,
+            -1,
+        ),
+    ):
+        # Activation overpotential at every gas node across the electrode
+        eta = electrode.potential_at_gas_nodes(
+            potential, c.shape[1]
+        ) - sign * electrode.kinetic.V_nernst_half(T, R * T * c)
+        losses.append(sign * np.mean(eta))
+    return ohmic, losses[0], losses[1]
 
 
 def durability_test():
@@ -21,11 +76,15 @@ def durability_test():
     fuelMix = properties.Mixture(
         (properties.BasicSpecies.H2, properties.BasicSpecies.H2O)
     )
-    airMix = properties.Mixture((properties.BasicSpecies.O2))
+    airMix = properties.Mixture(
+        (properties.BasicSpecies.O2, properties.BasicSpecies.N2)
+    )
 
-    # Define cell layers
+    # Define cell layers. The Ni-YSZ layer is a 10 um active electrode on a 1000 um
+    # support that only transports gas; the area-based kinetics (gamma) are spread
+    # over the electrode.
     Ni_YSZ = layers.Layer(
-        delta=1000e-6 + 10e-6,
+        delta=10e-6,
         kinetic=layers.ButlerVolmer(
             fuelMix,
             nu=np.array([-1, 1]),
@@ -52,6 +111,9 @@ def durability_test():
             r_ed_max=500e-9,
         ),
     )
+    Ni_YSZ_support = layers.Layer(
+        delta=1000e-6, transport=layers.BinaryFick(dp=600e-9, epsilon=0.3, tau=2)
+    )
     YSZ = layers.Layer(
         delta=8e-6 - 1.5e-6,
         conductivity=layers.Conductivity(
@@ -74,12 +136,14 @@ def durability_test():
         delta=32e-6,
         kinetic=layers.ButlerVolmer(
             airMix,
-            alpha=0.65,
-            beta=1 - 0.65,
+            # Butler-Volmer acts on the air reaction current, negative (O2 reduction)
+            # in fuel-cell operation: alpha and beta swapped (see 2_degradation.ipynb)
+            alpha=1 - 0.65,
+            beta=0.65,
             gamma=1.51556e8,
-            nu=np.array([-0.5]),
+            nu=np.array([-0.5, 0.0]),
             E_act=1.45 / 8.617333262e-5 * 8.314510,
-            p=np.array([0.22]),
+            p=np.array([0.22, 0.0]),
         ),
         transport=layers.BinaryFick(dp=6e-7, epsilon=0.3, tau=2.8),
         degradation=degradation.ChromiumPoison(
@@ -99,9 +163,17 @@ def durability_test():
         ),
     )
 
-    # Define cell
+    # Define cell, with its gas channels (length, width, height [m])
+    channel = cell.ChannelGeometry(length=0.04, width=0.04, height=1e-3)
     cellModel = cell.Cell(
-        16e-4, Ni_YSZ, (YSZ, YSZ_CGO, CGO, Crofer22, CrScale), LSCF_CGO, elements=10
+        16e-4,
+        Ni_YSZ,
+        (YSZ, YSZ_CGO, CGO, Crofer22, CrScale),
+        LSCF_CGO,
+        elements=10,
+        fuel_channel=channel,
+        air_channel=channel,
+        fuel_support=Ni_YSZ_support,
     )
 
     # Define boundary conditions
@@ -109,8 +181,8 @@ def durability_test():
     n_air = 0.000345476  # mol/s
     x_H2 = 0.94
     x_O2 = 0.21
-    conditions = cell.BoundaryData(
-        V=0.9,
+    conditions = boundary.BoundaryData(
+        V=0.75,  # voltage guess, the current is held
         j=0.7e4,
         n_fuel=np.array([n_fuel * x_H2, n_fuel * (1 - x_H2)]),
         n_air=np.array([n_air * x_O2, n_air * (1 - x_O2)]),
@@ -118,121 +190,38 @@ def durability_test():
         P=1e5,
     )
 
-    # Solve ODE problem
+    # Solve ODE problem: the degradation material variables over 5000 h
     start_time = process_time()
-    solution = cellModel.solve_for_time(conditions, "current", 5000)  # ty: ignore[deprecated]
+    solution = AsymptoticSolver().solve(
+        cellModel, conditions, np.linspace(0, 5000, 51), "current"
+    )
     print(f"Computation time : {process_time() - start_time} seconds")
 
-    """
-
-    fig, (ax1,ax2,ax3) = plt.subplots(1,3, figsize=(6.4*3,4.8))
-
-    r_pol_fuel = np.zeros((len(solution.t),cellModel.elements))
-    r_pol_air = np.zeros((len(solution.t),cellModel.elements))
-    r_ohm = np.zeros((len(solution.t),cellModel.elements))
-
-    l = np.array([1/cellModel.elements*(i+1) - 0.5*1/cellModel.elements for i in range(cellModel.elements)])
-    r_pol_fuel_0 = Ni_YSZ.degradation.pol_deg(Ni_YSZ.degradation.m0)
-    # Breakaway corrosion
-    rho_Cr2O3 = 5220
-
-    M_o = 15.9994   # g/mol
-    M_Cr = 51.9961  # g/mol
-
-    C_breakaway = 369.01 * (conditions.T**(-1.205)) * 100
-    h_IC = 3e-4#2.5e-3
-    L_cell = 4e-2
-    w_cell = 4e-2
-    n_segment = cellModel.elements
-    h = h_IC / (1 + h_IC/(L_cell/n_segment) + h_IC/w_cell)       # Eq.(6.5) Reddy thesis and https://doi.org/10.1002/(SICI)1521-4176(200004)51:4%3C224::AID-MACO224%3E3.0.CO;2-B
-    C_0 = 22.92
-    rho_interconnect = 7700 # kg/m3
-    h_max = (C_0 - C_breakaway)/100 * rho_interconnect * h/2 * (3/2) * (M_o / M_Cr) / rho_Cr2O3
-
-    for t in range(len(solution.t)):
-        for i in range(cellModel.elements):
-            r_pol_fuel[t][i] = Ni_YSZ.degradation.pol_deg(solution.y[i*2][t])/r_pol_fuel_0
-            r_pol_air[t][i] = solution.y[1+i*2][t]
-            r_ohm[t][i] = 1-solution.y[2*cellModel.elements+i][t]/h_max
-
-    for t in range(len(solution.t)):
-        if solution.t[t] > 0 and solution.t[t] < 1:
-            pass
-        else:
-            ax1.plot(l,r_pol_fuel[t],label=f"{round(solution.t[t])} h")
-            ax1.set_xlabel("Normalized cell length [-]")
-            ax1.set_ylabel("Fuel electrode area ratio [-]")
-
-            ax2.plot(l,r_pol_air[t],label=f"{round(solution.t[t])} h")
-            ax2.set_xlabel("Normalized cell length [-]")
-            ax2.set_ylabel("Air electrode area ratio [-]")
-
-            ax3.plot(l,r_ohm[t],label=f"{round(solution.t[t])} h")
-            ax3.set_xlabel("Normalized cell length [-]")
-            ax3.set_ylabel("Normalized corrosion thickness [-]")
-
-
-    plt.legend(loc='upper left', bbox_to_anchor=(1.05, 1), borderaxespad=0)
-    """
-
-    """
-    fig, ax = plt.subplots(figsize=(6.4*3,4.8))
-    # Solve 1D problem for material conditions
-    conditions.V = 0.75
-    y_matrix = np.transpose(solution.y)
-    V = np.zeros(len(y_matrix))
-    for i, y in enumerate(y_matrix):
-        steady_solution = cellModel.solve_time_step(y, conditions, "current")
-        V[i] = np.sum(steady_solution[0]) / cellModel.elements
-        conditions.V = V[i]
-
-    ax.plot(solution.t, V, marker="o", markersize=5, label="Model", color="r")
-    ax.set_xlabel("Time (h)")
-    ax.set_ylabel("Cell voltage (V)")
-
-    # Add experimental data for comparison
-    script_dir = Path(__file__).parent
-    data = pd.read_csv(script_dir / "data/700C_75FU_40AIR.csv")
-    ax.scatter(
-        data["t"], data["V"], label="Experiment", edgecolors="b", facecolor="none"
-    )
-    plt.title("94%H2+6%H2O | 21%O2+79%N2 | 700 degC", fontsize=14, loc="center")
-    plt.legend()
-    """
-
-    # Solve 1D problem for material conditions
+    # Voltage losses of the steady state at each output time
+    n_t = solution.time.size
+    eta_fuel, eta_air, eta_ohm = np.zeros(n_t), np.zeros(n_t), np.zeros(n_t)
+    solver = SteadyStateSolver()
+    state = None
+    for i, y in enumerate(solution.solution):
+        steady = solver.solve(
+            cellModel, conditions, "current", initial_state=state, degradation=y
+        )
+        state = steady.cell_state
+        eta_ohm[i], eta_fuel[i], eta_air[i] = voltage_losses(
+            cellModel, state, conditions, steady.current_density, y
+        )
+    ocv = solution.voltage + eta_fuel + eta_air + eta_ohm
 
     fig, ax = plt.subplots(figsize=(6.4, 4.8))
-    conditions.V = 0.75
-    y_matrix = np.transpose(solution.y)
-    eta_fuel = np.zeros(len(y_matrix))
-    eta_air = np.zeros(len(y_matrix))
-    eta_ohm = np.zeros(len(y_matrix))
-    ocv = np.zeros(len(y_matrix))
-    for i, y in enumerate(y_matrix):
-        steady_solution = cellModel.solve_time_step(y, conditions, "current")  # ty: ignore[deprecated]
-        eta_fuel[i] = np.sum(steady_solution[8]) / cellModel.elements
-        eta_air[i] = np.sum(steady_solution[9]) / cellModel.elements
-        eta_ohm[i] = np.sum(steady_solution[10:]) / cellModel.elements
-        ocv[i] = (
-            np.sum(steady_solution[0]) / cellModel.elements
-            + eta_fuel[i]
-            + eta_air[i]
-            + eta_ohm[i]
-        )
-
-        conditions.V = np.sum(steady_solution[0]) / cellModel.elements
-
-    ax.plot(solution.t, ocv, label="OCV")
-    ax.plot(solution.t, ocv - eta_ohm, label="Ohmic")
-    ax.fill_between(solution.t, ocv, ocv - eta_ohm, alpha=0.5, color="C1")
-    ax.plot(solution.t, ocv - eta_ohm - eta_fuel, label="Fuel")
+    t = solution.time
+    ax.plot(t, ocv, label="OCV")
+    ax.plot(t, ocv - eta_ohm, label="Ohmic")
+    ax.fill_between(t, ocv, ocv - eta_ohm, alpha=0.5, color="C1")
+    ax.plot(t, ocv - eta_ohm - eta_fuel, label="Fuel")
+    ax.fill_between(t, ocv - eta_ohm, ocv - eta_ohm - eta_fuel, alpha=0.5, color="C2")
+    ax.plot(t, ocv - eta_ohm - eta_fuel - eta_air, label="Air")
     ax.fill_between(
-        solution.t, ocv - eta_ohm, ocv - eta_ohm - eta_fuel, alpha=0.5, color="C2"
-    )
-    ax.plot(solution.t, ocv - eta_ohm - eta_fuel - eta_air, label="Air")
-    ax.fill_between(
-        solution.t,
+        t,
         ocv - eta_ohm - eta_fuel,
         ocv - eta_ohm - eta_fuel - eta_air,
         alpha=0.5,

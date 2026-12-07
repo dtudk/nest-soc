@@ -9,9 +9,10 @@ The **nest-soc** package is a work in progress and this is a early preview versi
 4. Polarization curve simulation for CO2-CO operation and carbon formation prdiction
 5. Electrochemical impedance spectroscopy (EIS) simulation.
 
-The `nest.eis` subpackage provides the model, steady-state and transient
-solvers, voltage-ramp and current-interruption protocols, impedance extraction,
-plotting, and Excel export:
+The `nest.cell.Cell` class describes the spatially resolved cell (gas channels,
+porous electrodes, electrolyte), and `nest.solvers` provides the steady-state,
+transient (with an optional external circuit and impedance from the transient),
+small-signal impedance and degradation (asymptotic) solvers.
 
 
 ### Running preview

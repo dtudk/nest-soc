@@ -125,6 +125,23 @@ def test_current_step_relaxes_to_new_steady_state(resolved_cell, make_boundary):
     assert result.voltage[-1] == pytest.approx(expected.voltage, abs=1e-5)
 
 
+def test_linear_voltage_ramp(resolved_cell, make_boundary):
+    """A linearly interpolated voltage is followed between its time points."""
+    boundary = make_boundary()
+    boundary.time = np.array([0.0, STEP_AT])
+    boundary.V = np.array([0.85, 0.80])
+    times = np.array([0.0, STEP_AT / 4, STEP_AT / 2, STEP_AT, T_END])
+    result = TransientSolver().solve(resolved_cell, boundary, times)
+
+    expected = SteadyStateSolver().solve(resolved_cell, make_boundary(V=0.80))
+    np.testing.assert_allclose(result.voltage, [0.85, 0.8375, 0.825, 0.80, 0.80])
+    # The current follows the falling voltage (fuel-cell current grows)
+    assert np.all(np.diff(result.mean_current_density[:4]) > 0)
+    np.testing.assert_allclose(
+        result.current_density[-1], expected.current_density, rtol=1e-4
+    )
+
+
 def test_small_step_matches_dc_impedance(resolved_cell, make_boundary):
     """The settled current change of a small voltage step is the DC admittance."""
     dV = -1e-4
@@ -135,6 +152,42 @@ def test_small_step_matches_dc_impedance(resolved_cell, make_boundary):
     impedance = ImpendanceSolver().solve(resolved_cell, make_boundary(V=0.8), 1e-6)
     # Fuel-cell current is positive, so dj/dV = -1/Z (see ImpendanceSolver.solve)
     assert dj / dV == pytest.approx(-1 / impedance.real[0], rel=2e-3)
+
+
+def test_small_interrupt_matches_impedance_spectrum(resolved_cell, make_boundary):
+    """
+    The impedance of a small current interrupt to open circuit is the small-signal
+    impedance at open circuit, over the whole spectrum (3_eis.ipynb, section 6).
+    """
+    eps = 1e-3  # V above open circuit before the interrupt
+    solver = SteadyStateSolver()
+    ocv = solver._open_circuit_voltage(
+        solver.initial_state(resolved_cell, make_boundary())
+    )
+    frequency = np.geomspace(1e-2, 1e5, 40)
+    reference = (
+        ImpendanceSolver()
+        .solve(resolved_cell, make_boundary(V=ocv), frequency)
+        .impedance
+    )
+
+    start = solver.solve(resolved_cell, make_boundary(V=ocv + eps), "voltage")
+    # Dense output: the Fourier transform is of the piecewise-linear record
+    times = np.r_[0.0, np.geomspace(1e-9, T_END, 3000)]
+    result = TransientSolver(rtol=1e-9, atol=1e-11).solve(
+        resolved_cell,
+        make_boundary(j=0.0),
+        times,
+        "current",
+        initial_state=start.cell_state,
+    )
+    Z = result.impedance(
+        frequency,
+        voltage_before=ocv + eps,
+        current_before=float(start.current_density.mean()),
+    )
+
+    assert np.max(np.abs(Z - reference)) < 5e-4 * np.max(np.abs(reference))
 
 
 def test_frozen_degradation(make_boundary):
@@ -255,6 +308,27 @@ def test_impedance_of_an_rc_interrupt():
     Z = after.impedance(frequency, voltage_before=0.0, current_before=100.0)
     np.testing.assert_allclose(Z, expected, rtol=1e-3)
     assert result.impedance(10.0, start=0.0).shape == ()
+
+
+def test_impedance_of_an_rc_voltage_step():
+    """A voltage step gives the same impedance from the current relaxation."""
+    R0, R1, tau, step = 0.1, 0.2, 1e-3, 0.01
+    time = np.r_[0.0, np.geomspace(1e-9, 1.0, 4000)]
+    effective_tau = tau * R0 / (R0 + R1)
+    current = -step / (R0 + R1) * (1 + R1 / R0 * np.exp(-time / effective_tau))
+    result = TimeResult(
+        voltage=np.full(time.size, step),
+        current_density=current[:, None],
+        cell_state=None,  # ty: ignore[invalid-argument-type]
+        time=time,
+        solution=np.empty((time.size, 0)),
+    )
+    frequency = np.geomspace(1.0, 1e5, 30)
+
+    Z = result.impedance(frequency, voltage_before=0.0, current_before=0.0)
+    np.testing.assert_allclose(
+        Z, R0 + R1 / (1 + 2j * np.pi * frequency * tau), rtol=1e-3
+    )
 
 
 def test_impedance_without_excitation_is_nan():

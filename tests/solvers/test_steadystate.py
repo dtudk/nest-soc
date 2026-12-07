@@ -5,8 +5,20 @@ import pytest
 from conftest import make_resolved_cell
 
 from nest.cell import Cell
-from nest.eis import Model, solve_steady  # ty: ignore[deprecated]
 from nest.solvers.steadystate import SteadyStateSolver
+
+# Former nest.eis steady solution of the resolved test cell (solve_steady), at
+# 50 mV below open circuit: voltage [V], current density [A/m^2], and outlet
+# concentrations [mol/m^3] (H2, H2O and O2, N2)
+EIS_VOLTAGE = 0.8958355162569759
+EIS_CURRENT = [
+    15.793086653914655,
+    15.756857250592835,
+    15.720699778531964,
+    15.684614050925914,
+]
+EIS_FUEL_OUTLET = [4.7873514198729605, 7.239884084621313]
+EIS_AIR_OUTLET = [2.396020762308371, 9.631214742185906]
 
 
 def _ocv(cell, boundary):
@@ -66,15 +78,23 @@ def test_current_mode_round_trip(resolved_cell, make_boundary):
 
 
 def test_matches_eis_steady_solver(resolved_cell, make_boundary):
-    """The EIS model solves the same equations with a different algorithm."""
+    """
+    The former nest.eis model solved the same equations with a different algorithm
+    (column-wise scipy root); its solution at 50 mV below open circuit is kept here.
+    """
     boundary = make_boundary()
     boundary.V = _ocv(resolved_cell, boundary) - 0.05
+    assert boundary.V == pytest.approx(EIS_VOLTAGE, abs=1e-12)
     result = SteadyStateSolver().solve(resolved_cell, boundary, "voltage")
+    state = result.cell_state
 
-    model = Model(resolved_cell, boundary, n_x=4, n_zf=2, n_za=2, n_zs=2)  # ty: ignore[deprecated]
-    reference = solve_steady(model, boundary.V)  # ty: ignore[deprecated]
-
-    np.testing.assert_allclose(result.cell_state.to_vector(), reference.x, rtol=1e-6)
+    np.testing.assert_allclose(result.current_density, EIS_CURRENT, rtol=1e-6)
+    np.testing.assert_allclose(
+        state.fuel_channel_concentrations[:, -1], EIS_FUEL_OUTLET, rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        state.air_channel_concentrations[:, -1], EIS_AIR_OUTLET, rtol=1e-6
+    )
 
 
 def test_infinite_conductivity_matches_large_conductivity(make_boundary):
