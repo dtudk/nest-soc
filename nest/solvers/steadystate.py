@@ -2,6 +2,8 @@
 Steady-state solver for the Cell model.
 """
 
+from __future__ import annotations
+
 import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING

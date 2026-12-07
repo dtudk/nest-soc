@@ -105,7 +105,9 @@ class FiniteDifferenceJacobian:
         assert self.sparsity is not None
         self.last_was_dense = False
 
-        differences = np.empty((self.n_groups, f0.size))
+        n_groups = self.n_groups
+        assert n_groups is not None  # groups is set
+        differences = np.empty((n_groups, f0.size))
         for group in range(differences.shape[0]):
             z_step = z.copy()
             members = self.groups == group

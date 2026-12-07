@@ -7,7 +7,8 @@ from conftest import make_resolved_cell
 from nest.boundary import BoundaryData
 from nest.solvers.frequency import ImpendanceSolver
 from nest.solvers.steadystate import SteadyStateSolver
-from nest.solvers.time_integrator import AsymptoticSolver, TransientSolver
+from nest.circuit import ExternalCircuit
+from nest.solvers.time_integrator import AsymptoticSolver, TimeResult, TransientSolver
 
 T_END = 100.0  # s, long enough to settle after a step
 STEP_AT = 1.0  # s
@@ -167,3 +168,96 @@ def test_without_capacitance_raises(lumped_style_cell, make_boundary):
 def test_invalid_mode_raises(resolved_cell, make_boundary):
     with pytest.raises(ValueError, match="mode"):
         TransientSolver().solve(resolved_cell, make_boundary(), np.array([0, 1.0]), "x")
+
+
+# --- External circuit ---------------------------------------------------------------
+
+CIRCUIT = ExternalCircuit(
+    inductance=1e-7, wiring_resistance=5e-4, shunt_resistance=1.0, capacitance=1e-5
+)
+
+
+def test_circuit_interrupt_relaxes_to_open_circuit(resolved_cell, make_boundary):
+    """The open switch charges until no current flows: the cell ends at j = 0."""
+    j_before = 1000.0
+    boundary = make_boundary(j=j_before)
+    times = np.r_[0.0, np.geomspace(1e-9, T_END, 200)]
+    result = TransientSolver().solve(
+        resolved_cell, boundary, times, "current", circuit=CIRCUIT
+    )
+    steady = SteadyStateSolver().solve(resolved_cell, boundary, "current")
+    open_circuit = SteadyStateSolver().solve(
+        resolved_cell, make_boundary(j=0.0), "current"
+    )
+    circuit = result.circuit
+    assert circuit is not None and result.capacitor_voltage is not None
+
+    # Balanced at the start: no current change while the capacitor is uncharged
+    assert circuit.source_voltage == pytest.approx(
+        steady.voltage - CIRCUIT.resistance * j_before * resolved_cell.area
+    )
+    assert result.voltage[0] == pytest.approx(steady.voltage, abs=1e-6)
+    assert result.mean_current_density[0] == pytest.approx(j_before)
+    # At the end the current is zero and the capacitor holds the voltage difference
+    assert result.mean_current_density[-1] == pytest.approx(0.0, abs=1e-3)
+    assert result.voltage[-1] == pytest.approx(open_circuit.voltage, abs=1e-5)
+    assert result.capacitor_voltage[-1] == pytest.approx(
+        result.voltage[-1] - circuit.source_voltage, abs=1e-5
+    )
+
+
+def test_circuit_requires_current_mode(resolved_cell, make_boundary):
+    with pytest.raises(ValueError, match="circuit"):
+        TransientSolver().solve(
+            resolved_cell, make_boundary(), np.array([0, 1.0]), circuit=CIRCUIT
+        )
+
+
+# --- TimeResult.impedance -----------------------------------------------------------
+
+
+def _rc_interrupt(time, R0=0.1, R1=0.2, tau=1e-3, j_before=100.0):
+    """
+    Interrupt of a series R0 and parallel R1-C (time constant tau) at time 0.
+
+    Returns
+    -------
+    TimeResult
+        Voltage and current density of the interrupt, one channel element.
+    """
+    after = time >= 0
+    current = np.where(after, 0.0, j_before)
+    voltage = np.where(
+        after, j_before * (R0 + R1 * -np.expm1(-np.maximum(time, 0) / tau)), 0.0
+    )
+    return TimeResult(
+        voltage=voltage,
+        current_density=current[:, None],
+        cell_state=None,  # ty: ignore[invalid-argument-type]
+        time=time,
+        solution=np.empty((time.size, 0)),
+    )
+
+
+def test_impedance_of_an_rc_interrupt():
+    R0, R1, tau = 0.1, 0.2, 1e-3
+    time = np.r_[-1.0, 0.0, np.geomspace(1e-8, 1.0, 2000)]
+    result = _rc_interrupt(time, R0, R1, tau)
+    frequency = np.geomspace(1.0, 1e5, 30)
+    expected = R0 + R1 / (1 + 2j * np.pi * frequency * tau)
+
+    # The value before is the last output before the interrupt
+    np.testing.assert_allclose(
+        result.impedance(frequency, start=0.0), expected, rtol=1e-3
+    )
+    # Or given explicitly, with the record starting at the interrupt
+    after = _rc_interrupt(time[1:], R0, R1, tau)
+    Z = after.impedance(frequency, voltage_before=0.0, current_before=100.0)
+    np.testing.assert_allclose(Z, expected, rtol=1e-3)
+    assert result.impedance(10.0, start=0.0).shape == ()
+
+
+def test_impedance_without_excitation_is_nan():
+    time = np.linspace(0.0, 1.0, 5)
+    result = _rc_interrupt(time, j_before=0.0)
+    assert np.isnan(result.impedance(np.array([1.0, 10.0]))).all()

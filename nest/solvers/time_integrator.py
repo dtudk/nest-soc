@@ -2,7 +2,10 @@
 Time-integration solvers for the Cell model.
 """
 
+from __future__ import annotations
+
 import copy
+import dataclasses
 from abc import abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -17,6 +20,7 @@ from nest.solvers.steadystate import SteadyStateResult, SteadyStateSolver
 if TYPE_CHECKING:
     from nest.boundary import BoundaryData
     from nest.cell import Cell, CellState, FrozenTerms
+    from nest.circuit import ExternalCircuit
 
 # solve_ivp methods that accept a sparse Jacobian from a callable
 _SPARSE_JACOBIAN_METHODS = ("BDF", "Radau")
@@ -84,6 +88,12 @@ class TimeResult(NestResult):
         Output times, shaped (n_t,) ([s], or [h] for AsymptoticSolver).
     solution : np.ndarray
         State vectors at the output times, shaped (n_t, n_y).
+    circuit : ExternalCircuit, optional
+        External circuit of a TransientSolver solve, with its source voltage set;
+        None without one.
+    capacitor_voltage : np.ndarray, optional
+        Capacitor voltage of the circuit at the output times [V], shaped (n_t,);
+        None without a circuit.
 
     """
 
@@ -91,6 +101,90 @@ class TimeResult(NestResult):
     current_density: np.ndarray
     time: np.ndarray
     solution: np.ndarray
+    circuit: ExternalCircuit | None = None
+    capacitor_voltage: np.ndarray | None = None
+
+    @property
+    def mean_current_density(self) -> np.ndarray:
+        """
+        Mean current density at the output times [A/m^2], shaped (n_t,).
+
+        Returns
+        -------
+        np.ndarray
+            Mean current density over the channel [A/m^2].
+
+        """
+        return self.current_density.mean(axis=1)
+
+    def impedance(
+        self,
+        frequency: float | np.ndarray,
+        start: float | None = None,
+        voltage_before: float | None = None,
+        current_before: float | None = None,
+        voltage: np.ndarray | None = None,
+    ) -> np.ndarray:
+        r"""
+        Impedance from the voltage and mean-current transient after a load change.
+
+        The record is the output times from start on, as a piecewise-linear signal
+        (the times may be unevenly spaced, e.g. logarithmic); its derivative is
+        Fourier transformed exactly on each interval. The signals are taken constant
+        after the record, so record until the cell has relaxed and resolve the
+        fastest response. A small load change gives the small-signal impedance.
+
+        Parameters
+        ----------
+        frequency : float or np.ndarray
+            Frequencies [Hz].
+        start : float, optional
+            Time of the load change [s]; defaults to the first output time.
+        voltage_before : float, optional
+            Steady voltage before the load change [V]; defaults to the voltage at
+            the last output time before start, or else at start.
+        current_before : float, optional
+            Steady mean current density before the load change [A/m^2]; defaults
+            as voltage_before.
+        voltage : np.ndarray, optional
+            Measured voltage at the output times [V], shaped (n_t,), e.g. including
+            an external voltage drop; defaults to the cell voltage.
+
+        Returns
+        -------
+        np.ndarray
+            Complex area-specific impedance [ohm m^2], shaped like frequency; NaN
+            where the current is not excited.
+
+        Notes
+        -----
+        .. math:: Z(f) = -\mathcal{F}\{dV/dt\} / \mathcal{F}\{d\bar{j}/dt\}
+
+        """
+        time = self.time
+        voltage = self.voltage if voltage is None else np.asarray(voltage, float)
+        current = self.mean_current_density
+        start = float(time[0]) if start is None else float(start)
+        before = np.flatnonzero(time < start)
+        k = before[-1] if before.size else int(np.searchsorted(time, start))
+        voltage_before = voltage[k] if voltage_before is None else voltage_before
+        current_before = current[k] if current_before is None else current_before
+
+        record = time >= start
+        time = time[record] - start
+        voltage, current = voltage[record], current[record]
+        frequency = np.asarray(frequency, dtype=float)
+        f = frequency.reshape(-1, 1)
+        # Transform of a constant slope over each interval, shaped (n_f, n_t - 1)
+        dt = np.diff(time)
+        weight = np.exp(-1j * np.pi * f * (time[:-1] + time[1:])) * np.sinc(f * dt)
+        v_star = voltage[0] - voltage_before + weight @ np.diff(voltage)
+        j_star = current[0] - current_before + weight @ np.diff(current)
+
+        excitation = abs(current[0] - current_before) + np.abs(np.diff(current)).sum()
+        excited = np.abs(j_star) > 1e-12 * excitation
+        Z = np.where(excited, -v_star / np.where(excited, j_star, 1.0), np.nan)
+        return Z.reshape(frequency.shape)
 
 
 class TimeSolver(Solver):
@@ -276,6 +370,7 @@ class TransientSolver(TimeSolver):
         initial_state: CellState | None = None,
         degradation: np.ndarray | None = None,
         options: dict | None = None,
+        circuit: ExternalCircuit | None = None,
     ) -> TimeResult:
         """
         Integrate the cell state in time under the boundary load.
@@ -298,6 +393,12 @@ class TransientSolver(TimeSolver):
             Cell.degradation_by_layer); None (default) for no degradation.
         options : dict, optional
             Extra keyword arguments for scipy.integrate.solve_ivp (e.g. max_step).
+        circuit : ExternalCircuit, optional
+            External series circuit ("current" mode only): the cell current is then
+            the circuit current, integrated in time from j_at(time[0]) * area with
+            an uncharged capacitor; boundary.j sets only this initial current. A
+            source_voltage of None balances the circuit at time[0]. An array atol
+            then has two more values, for the current and the capacitor voltage.
 
         Returns
         -------
@@ -305,7 +406,8 @@ class TransientSolver(TimeSolver):
             time [s]; solution: cell states at the output times, shaped (n_t, n_y),
             in CellState.to_vector layout; voltage [V], shaped (n_t,);
             current_density [A/m^2], shaped (n_t, n_x); cell_state: state at the
-            last output time.
+            last output time; with a circuit, also circuit (with its source voltage)
+            and capacitor_voltage [V], shaped (n_t,).
 
         """
         if mode not in ("voltage", "current"):
@@ -320,6 +422,8 @@ class TransientSolver(TimeSolver):
                 "TransientSolver does not support energy_balance: its temperature is "
                 "quasi-steady (no thermal mass) and would follow the load instantly"
             )
+        if circuit is not None and mode != "current":
+            raise ValueError("an external circuit requires mode 'current'")
         time = np.asarray(time, dtype=float)
         t0, t1 = float(time[0]), float(time[-1])
 
@@ -331,19 +435,33 @@ class TransientSolver(TimeSolver):
                 cell, operating_point, mode, degradation=degradation
             ).cell_state
         y_scale, _ = self.steady_solver._scales(cell, boundary, initial_state)
+        terms = cell.frozen_terms(float(boundary.T), degradation)
+        y0 = initial_state.to_vector()
+        n_cell = y0.size
+        if circuit is not None:
+            # Circuit current [A] and capacitor voltage [V] follow the cell state
+            current0 = boundary.j_at(t0) * cell.area
+            if circuit.source_voltage is None:
+                V0 = self._voltage(
+                    cell, initial_state, boundary, t0, mode, degradation, terms
+                )
+                circuit = dataclasses.replace(
+                    circuit, source_voltage=V0 - circuit.resistance * current0
+                )
+            y0 = np.r_[y0, current0, 0.0]
+            y_scale = np.r_[y_scale, max(abs(current0), cell.area), 0.1]
 
         # Restart at every boundary time point, where the load may jump or kink
         edges = np.concatenate(([t0], boundary.breakpoints(t0, t1), [t1]))
-        z = initial_state.to_vector() / y_scale
+        z = y0 / y_scale
         states = []
         # The sparsity learned by earlier solves of this cell and mode is kept
-        key = (id(cell), mode, z.size)
+        key = (id(cell), mode, z.size, circuit is not None)
         finite_difference = self._sparsity.pop(key, None) or FiniteDifferenceJacobian()
         if len(self._sparsity) >= 8:
             self._sparsity.pop(next(iter(self._sparsity)))
         self._sparsity[key] = finite_difference
         jacobian = _CarriedJacobian(self.rhs, finite_difference)
-        terms = cell.frozen_terms(float(boundary.T), degradation)
         for k, (start, end) in enumerate(zip(edges[:-1], edges[1:])):
             inside = time[(time >= start) & (time <= end)]
             if k > 0:
@@ -358,6 +476,7 @@ class TransientSolver(TimeSolver):
                 degradation=degradation,
                 terms=terms,
                 segment=(start, end),
+                circuit=circuit,
             )
             segment_options = dict(options or {})
             if self.method in _SPARSE_JACOBIAN_METHODS:
@@ -366,6 +485,7 @@ class TransientSolver(TimeSolver):
             z = solution[-1]
             states.append(solution[np.isin(segment, inside)])
         solution = np.concatenate(states) * y_scale
+        solution, circuit_solution = solution[:, :n_cell], solution[:, n_cell:]
 
         T = float(boundary.T)
         voltage = np.empty(time.size)
@@ -373,8 +493,9 @@ class TransientSolver(TimeSolver):
         state = initial_state
         for k, (t, y) in enumerate(zip(time, solution)):
             state = initial_state.from_vector(y)
+            j = None if circuit is None else circuit_solution[k, 0] / cell.area
             voltage[k] = self._voltage(
-                cell, state, boundary, t, mode, degradation, terms
+                cell, state, boundary, t, mode, degradation, terms, j
             )
             current_density[k] = self.steady_solver._current_density(
                 cell, state, voltage[k], T, degradation, terms
@@ -385,6 +506,8 @@ class TransientSolver(TimeSolver):
             cell_state=state,
             time=time,
             solution=solution,
+            circuit=circuit,
+            capacitor_voltage=None if circuit is None else circuit_solution[:, 1],
         )
 
     def rhs(self, t: float, y: np.ndarray, **kwargs) -> np.ndarray:
@@ -396,10 +519,12 @@ class TransientSolver(TimeSolver):
         t : float
             Time [s].
         y : np.ndarray
-            Scaled cell state (CellState.to_vector divided by the scales).
+            Scaled cell state (CellState.to_vector divided by the scales), followed
+            by the circuit current and capacitor voltage with a circuit.
         **kwargs
             cell, boundary, mode, template (CellState with the field shapes),
-            y_scale, degradation, and segment (start, end) [s], forwarded from solve.
+            y_scale, degradation, segment (start, end) [s], and circuit (or None),
+            forwarded from solve.
 
         Returns
         -------
@@ -420,15 +545,26 @@ class TransientSolver(TimeSolver):
         # The load inside [start, end): a jump at end belongs to the next segment
         t_load = min(t, np.nextafter(end, start))
 
-        state = kwargs["template"].from_vector(y * y_scale)
+        circuit: ExternalCircuit | None = kwargs.get("circuit")
+        y = y * y_scale
+        j = None
+        if circuit is not None:
+            y, (current, capacitor_voltage) = y[:-2], y[-2:]
+            j = current / cell.area
+        state = kwargs["template"].from_vector(y)
         operating_point = copy.copy(boundary)
         operating_point.V = self._voltage(
-            cell, state, boundary, t_load, kwargs["mode"], degradation, terms
+            cell, state, boundary, t_load, kwargs["mode"], degradation, terms, j
         )
         derivatives = cell._voltage_state_derivative(
             state, operating_point, degradation, terms
-        )
-        return derivatives.to_vector() / y_scale
+        ).to_vector()
+        if circuit is not None:
+            derivatives = np.r_[
+                derivatives,
+                circuit.derivatives(current, capacitor_voltage, operating_point.V),
+            ]
+        return derivatives / y_scale
 
     @staticmethod
     def _voltage(
@@ -439,11 +575,13 @@ class TransientSolver(TimeSolver):
         mode: str,
         degradation: np.ndarray | None = None,
         terms: FrozenTerms | None = None,
+        j: float | None = None,
     ) -> float:
         r"""
         Cell voltage at time t: the boundary voltage, or the one carrying j_at(t).
 
-        terms (Cell.frozen_terms) gives the resistance, if known.
+        terms (Cell.frozen_terms) gives the resistance, if known; j [A/m^2], if
+        given, replaces j_at(t) (the current of an external circuit).
 
         Returns
         -------
@@ -465,9 +603,9 @@ class TransientSolver(TimeSolver):
         )
         conductance = 1 / np.asarray(resistance)
         conductance = np.broadcast_to(conductance, psi_f[-1].shape)
+        j = boundary.j_at(t) if j is None else j
         return float(
-            (np.mean((psi_a[0] - psi_f[-1]) * conductance) - boundary.j_at(t))
-            / np.mean(conductance)
+            (np.mean((psi_a[0] - psi_f[-1]) * conductance) - j) / np.mean(conductance)
         )
 
 

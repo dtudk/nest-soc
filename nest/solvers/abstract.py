@@ -1,3 +1,7 @@
+# Annotations use names imported only for type checking: keep them unevaluated
+# (Python < 3.14 evaluates them eagerly)
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any

@@ -1745,7 +1745,7 @@ class Cell:
                         ],  # in case ni migration depends on overpotential
                     )
                     i += 1
-        power_dt = [boundary.j * boundary.V]
+        power_dt = np.array([boundary.j * boundary.V], dtype=float)
         # 4. Return it
         return np.concatenate((pol_deg_dt, ohm_deg_dt, power_dt))
 
