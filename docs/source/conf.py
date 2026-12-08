@@ -12,7 +12,7 @@ from pathlib import Path
 
 project = "nest"
 copyright = "2026, Danmark Tekniske Universitet"
-author = "Rafael Nogueira Nakashima, Javid Beyrami"
+author = "Rafael Nogueira Nakashima, Javid Beyrami, Oliver Lebtien Mohr"
 release = "0.3.1"
 
 # -- General configuration ---------------------------------------------------
