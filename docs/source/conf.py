@@ -13,7 +13,7 @@ from pathlib import Path
 project = "nest"
 copyright = "2026, Danmark Tekniske Universitet"
 author = "Rafael Nogueira Nakashima, Javid Beyrami, Oliver Lebtien Mohr"
-release = "0.3.1"
+release = "0.4.0"
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
