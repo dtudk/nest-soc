@@ -4,7 +4,9 @@ Regression: the steady-state solvers reproduce the deprecated lumped model.
 The cells are those of examples/tutorials/2_degradation.ipynb. The reference
 values come from the lumped solver (Cell.solve_for_voltage, Cell.solve_for_time), as
 printed by the former lumped version of 2_degradation.ipynb (git history before the
-notebooks were ported); Activity 2 was computed with the same lumped code.
+notebooks were ported); Activity 2 was computed with the same lumped code. The
+degradation run uses the Ni-YSZ microstructure, Crofer22 contact resistance and
+percolation model of dev's feature/percolation (its lumped notebook outputs).
 
 Each tolerance is the current difference between the two models, rounded up a
 little, so that a change making the models diverge further fails the test.
@@ -25,8 +27,8 @@ T_END = 5000.0  # h
 
 # Lumped model (former lumped 2_degradation.ipynb)
 LUMPED_CURRENT = 6964.348359560108  # A/m^2, mean current at 0.7 V, no degradation
-LUMPED_V_START = 0.6790261047197121  # V, 0.7 A/cm^2, beginning of life
-LUMPED_V_END = 0.6058245934825258  # V, after 5000 h
+LUMPED_V_START = 0.6925613109364717  # V, 0.7 A/cm^2, beginning of life
+LUMPED_V_END = 0.6127834812986134  # V, after 5000 h
 LUMPED_LAZY_V_START = 0.6817402297881989  # V, Activity 2
 LUMPED_LAZY_V_END = 0.6076400166789765  # V, Activity 2 after 5000 h
 
@@ -124,14 +126,20 @@ def make_tutorial_cell(with_degradation: bool) -> cell.Cell:
             x_H2O=0.01, j0=4.27254e7, E_act=1.45 / 8.617333262e-5 * 8.314510
         )
         fuel.degradation = degradation.NickelAgglomeration(
-            psi_ed=0.4,
-            psi_el=0.6,
-            r0_ed=300e-9,
-            r0_el=300e-9,
-            epsilon=0.3,
+            psi_ed=0.285 / (0.493 + 0.285),
+            psi_el=0.493 / (0.493 + 0.285),
+            r0_ed=211e-9,
+            r0_el=241e-9,
+            epsilon=0.22,
             alpha=3.04e8,
             E_act=242e3,
             r_ed_max=500e-9,
+        )
+        # Crofer22 contact resistance, 0.2 Ohm*cm^2
+        electrolyte.append(
+            layers.Layer(
+                delta=1, conductivity=layers.Conductivity(sigma0=1 / 0.2e-5, theta=0)
+            )
         )
         electrolyte.append(
             layers.Layer(
@@ -221,8 +229,8 @@ def test_degradation_start_voltage(degradation_run):
 
 
 def test_degradation_end_voltage(degradation_run):
-    """Notebook cell 24: voltage after 5000 h (now +3.5 mV)."""
-    assert degradation_run.voltage[-1] == pytest.approx(LUMPED_V_END, abs=4e-3)
+    """Notebook cell 24: voltage after 5000 h (now +4.0 mV)."""
+    assert degradation_run.voltage[-1] == pytest.approx(LUMPED_V_END, abs=4.5e-3)
 
 
 def test_lazy_model_voltages(lazy_run):

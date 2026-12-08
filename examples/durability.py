@@ -83,6 +83,7 @@ def durability_test():
     # Define cell layers. The Ni-YSZ layer is a 10 um active electrode on a 1000 um
     # support that only transports gas; the area-based kinetics (gamma) are spread
     # over the electrode.
+    # Ni-YSZ microstructure from AFL type B: https://doi.org/10.1016/j.jpowsour.2013.08.021
     Ni_YSZ = layers.Layer(
         delta=10e-6,
         kinetic=layers.ButlerVolmer(
@@ -97,16 +98,16 @@ def durability_test():
             E_act=1.09 / 8.617333262e-5 * 8.314510,
         ),
         transport=layers.BinaryFick(
-            dp=600e-9,
-            epsilon=0.3,
+            dp=2 * 382e-9,
+            epsilon=0.22,
             tau=2,
         ),
         degradation=degradation.NickelAgglomeration(
-            psi_ed=0.4,
-            psi_el=0.6,
-            r0_ed=250e-9,
-            r0_el=350e-9,
-            epsilon=0.3,
+            psi_ed=0.285 / (0.493 + 0.285),
+            psi_el=0.493 / (0.493 + 0.285),
+            r0_ed=211e-9,
+            r0_el=241e-9,
+            epsilon=0.22,
             alpha=3.04e8,
             r_ed_max=500e-9,
         ),
