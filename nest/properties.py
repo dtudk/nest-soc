@@ -150,25 +150,37 @@ class Specie:
         value = chebval(theta, viscosity_coefficients)
         return float(value) if value.ndim == 0 else value
 
-    def a(self, T: float) -> np.ndarray:
+    def a(self, T: float | np.ndarray) -> np.ndarray:
         """
         NASA coefficients for given temperature (T).
 
         Parameters
         ----------
-        T : float
-            Temperature [K]
+        T : float or numpy.ndarray
+            Temperature [K]; an array gives the coefficients of each temperature.
 
         Returns
         -------
         numpy.ndarray
-            NASA coefficients and temperature limits for the range containing T
+            NASA coefficients and temperature limits for the range containing T,
+            shaped (11,) for a scalar T and (11,) + T.shape for an array.
 
         """
+        if np.ndim(T) == 0:
+            for c in self.cs:
+                if c[9] <= T <= c[10]:
+                    return c
+            raise ValueError("Undefined coefficients for specified temperature")
+        T = np.asarray(T, dtype=float)
+        coefficients = np.empty((len(self.cs[0]),) + T.shape)
+        found = np.zeros(T.shape, dtype=bool)
         for c in self.cs:
-            if c[9] <= T <= c[10]:
-                return c
-        raise ValueError("Undefined coefficients for specified temperature")
+            inside = (c[9] <= T) & (T <= c[10]) & ~found
+            coefficients[:, inside] = np.asarray(c, dtype=float)[:, None]
+            found |= inside
+        if not found.all():
+            raise ValueError("Undefined coefficients for specified temperature")
+        return coefficients
 
     def cp(self, T: float) -> float:
         """
@@ -352,6 +364,20 @@ class Mixture:
         x = np.asarray(xs, dtype=float)
         viscosities = [specie.viscosity(T) for specie in self.species]
         molar_masses = [specie.M for specie in self.species]
+        if np.ndim(T) == 0:
+            # One temperature: the interaction matrix phi_ij is scalar, so the
+            # mixing rule is two array operations
+            mu = np.array(viscosities, dtype=float)
+            M = np.array(molar_masses, dtype=float)
+            phi = (
+                1
+                + np.sqrt(mu[:, None] / mu[None, :]) * (M[None, :] / M[:, None]) ** 0.25
+            ) ** 2 / np.sqrt(8 * (1 + M[:, None] / M[None, :]))
+            denominators = np.tensordot(phi, x, axes=(1, 0))
+            viscosity = np.sum(
+                x * mu.reshape((-1,) + (1,) * (x.ndim - 1)) / denominators, axis=0
+            )
+            return float(viscosity) if np.ndim(viscosity) == 0 else viscosity
         viscosity = np.zeros(np.broadcast_shapes(x[0].shape, np.shape(T)))
 
         for i, mu_i in enumerate(viscosities):
@@ -496,6 +522,9 @@ class Mixture:
                 ]
             )
         )
+
+    def __len__(self) -> int:
+        return len(self.species)
 
 
 class BasicSpecies:

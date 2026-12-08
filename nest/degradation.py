@@ -307,7 +307,16 @@ class NickelAgglomeration(Degradation):
             )
         else:
             # Suzuki and Oshima (1983). Ref [17] in Chen et al. 2009
-            z_ij = 0.5*(2-3**0.5)*(p+1)/(1+p-(p*(p+2))**0.5)*6 *psi_j/r_j/(psi_j/r_j+psi_i/r_i)
+            z_ij = (
+                0.5
+                * (2 - 3**0.5)
+                * (p + 1)
+                / (1 + p - (p * (p + 2)) ** 0.5)
+                * 6
+                * psi_j
+                / r_j
+                / (psi_j / r_j + psi_i / r_i)
+            )
         return z_ij
 
     def l_tpb(self, r_ed: float) -> float:
@@ -337,8 +346,8 @@ class NickelAgglomeration(Degradation):
 
         """
         z_ed_el = self.z_ij(self.psi_ed, self.psi_el, r_ed, self.r0_el)
-        r_c = np.minimum(r_ed,self.r0_el) * np.sin(self.theta)
-        
+        r_c = np.minimum(r_ed, self.r0_el) * np.sin(self.theta)
+
         return (3 / 2 * r_c / r_ed**3 * (1 - self.epsilon)) * self.psi_ed * z_ed_el
 
     def l_tpb_eff(self, r_ed: float) -> float:
@@ -455,7 +464,9 @@ class NickelAgglomeration(Degradation):
             / self.r0_el**3
             / (self.psi_el / self.r0_el**3 + self.psi_ed / (r / 1e6) ** 3)
         )
-        Z_el_el = self.z_ii(self.psi_el, self.psi_ed, self.r0_el, self.r0_ed) # assumed constant
+        Z_el_el = self.z_ii(
+            self.psi_el, self.psi_ed, self.r0_el, self.r0_ed
+        )  # assumed constant
         Z_el_ed = self.z_ij(self.psi_el, self.psi_ed, self.r0_el, r / 1e6)
         n_tot = (1 - self.epsilon) / (
             4 / 3 * pi * self.r0_el**3 * xi_el + 4 / 3 * pi * (r / 1e6) ** 3 * xi_ed
