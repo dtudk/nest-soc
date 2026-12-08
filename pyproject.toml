@@ -26,7 +26,8 @@ authors = [
 
 maintainers = [
     { name = "Javid Beyrami", email = "jabey@dtu.dk" },
-    { name = "Rafael Nogueira Nakashima", email = "rafnn@dtu.dk" }
+    { name = "Rafael Nogueira Nakashima", email = "rafnn@dtu.dk" },
+    { name = "Oliver Lebtien Mohr", email = "olebmo@dtu.dk" },
 ]
 
 dependencies = [
