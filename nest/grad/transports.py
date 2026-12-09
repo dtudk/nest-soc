@@ -57,6 +57,258 @@ def _location_jacobian(derivative, x):
     return as_output(full.reshape((n,) + x_shape + x_shape))
 
 
+def _solve_blocks(A, B):
+    """
+    Solve ``A X = B`` at every location.
+
+    Parameters
+    ----------
+    A : numpy.ndarray
+        matrices, shape ``(n, n) + loc``
+    B : numpy.ndarray
+        right-hand sides, shape ``(n, m) + loc``
+
+    Returns
+    -------
+    numpy.ndarray
+        solutions ``X``, shape ``(n, m) + loc``
+    """
+    A = np.moveaxis(A, (0, 1), (-2, -1))
+    B = np.moveaxis(B, (0, 1), (-2, -1))
+    return np.moveaxis(np.linalg.solve(A, B), (-2, -1), (0, 1))
+
+
+def _full_from_blocks(block):
+    """
+    Full Jacobian of a location-wise species coupling.
+
+    Parameters
+    ----------
+    block : numpy.ndarray
+        ``d out_i / d in_k`` at each location, shape ``(n, n) + loc``
+
+    Returns
+    -------
+    numpy.ndarray
+        Jacobian of shape ``(n,) + loc + (n,) + loc``, zero between locations
+    """
+    n, loc = block.shape[0], block.shape[2:]
+    size = int(np.prod(loc, dtype=int))
+    flat = block.reshape(n, n, size)
+    full = np.zeros((n, size, n, size))
+    full[:, np.arange(size), :, np.arange(size)] = np.moveaxis(flat, -1, 0)
+    return full.reshape((n,) + loc + (n,) + loc)
+
+
+def _diffusion_flux_partials(transport, temperature, gas, concentrations, concentration_gradient, viscous):
+    """
+    Location-wise partial derivatives of the dusty-gas / Stefan-Maxwell flux.
+
+    Differentiates :func:`nest.transports._diffusion_flux`: with ``A N = d``,
+    ``dN = A^{-1} (dd - dA N)``.
+
+    Parameters
+    ----------
+    transport : PorousTransport
+        porous layer (``dp``, ``epsilon``, ``tau``)
+    temperature : float or numpy.ndarray
+        temperature [K], broadcast over the locations ``concentrations.shape[1:]``
+    gas : nest.properties.Mixture
+        gas mixture
+    concentrations : numpy.ndarray
+        species concentrations [mol/m^3], shape ``(n,) + loc``
+    concentration_gradient : numpy.ndarray
+        concentration gradients [mol/m^4], same shape
+    viscous : bool
+        include the pressure-driven (Darcy) term, as :class:`DustyGas`
+
+    Returns
+    -------
+    dict
+        ``"concentrations"`` and ``"concentration_gradient"``: ``dN_i/dc_k`` and
+        ``dN_i/d(dc_k/dx)``, shape ``(n, n) + loc``; ``"temperature"``: ``dN_i/dT``,
+        shape ``(n,) + loc``
+    """
+    gas = _grad_mixture(gas)
+    c = np.asarray(concentrations, dtype=float)
+    g = np.asarray(concentration_gradient, dtype=float)
+    n, loc = c.shape[0], c.shape[1:]
+    T = np.broadcast_to(np.asarray(temperature, dtype=float), loc)
+    total = c.sum(axis=0)
+    P = R * T * total
+    x = c / total
+    eye = np.eye(n).reshape((n, n) + (1,) * len(loc))
+
+    porosity_factor = transport.epsilon / transport.tau
+    DK = porosity_factor * np.stack(
+        [np.broadcast_to(transport.D_knudsen(T, specie), loc) for specie in gas.species]
+    )
+    dDK_dT = DK / (2 * T)  # D_K grows with sqrt(T)
+    inverse_D = np.zeros((n, n) + loc)
+    dinverse_D_dT = np.zeros((n, n) + loc)  # at fixed pressure
+    dinverse_D_dP = np.zeros((n, n) + loc)
+    for i in range(n):
+        for j in range(i + 1, n):
+            inverse = 1 / (porosity_factor * gas.D_ij(i, j, T, P))
+            inverse_D[i, j] = inverse_D[j, i] = inverse
+            dinverse_D_dT[i, j] = dinverse_D_dT[j, i] = (
+                -(inverse**2) * porosity_factor * gas.D_ij.grad_T(i, j, T, P)
+            )
+            dinverse_D_dP[i, j] = dinverse_D_dP[j, i] = (
+                -(inverse**2) * porosity_factor * gas.D_ij.grad_P(i, j, T, P)
+            )
+
+    # A N = d, as in the base model
+    A = -x[:, None] * inverse_D
+    A[np.arange(n), np.arange(n)] = 1 / DK + np.einsum("ij...,j...->i...", inverse_D, x)
+    driving = -g
+    dd_dg = -np.broadcast_to(eye, (n, n) + loc).copy()
+    dd_dc = np.zeros((n, n) + loc)
+    dd_dT = np.zeros((n,) + loc)
+    dx_dc = (eye - x[:, None]) / total  # dx_i/dc_k
+    if viscous:
+        permeability = porosity_factor * transport.dp**2 / 32
+        mu = np.asarray(gas.viscosity(T, x), dtype=float)
+        dmu_dT = np.asarray(gas.viscosity.grad_T(T, x), dtype=float)
+        dmu_dx = np.broadcast_to(np.asarray(gas.viscosity.grad_xs(T, x), dtype=float), (n,) + loc)
+        dmu_dc = np.einsum("l...,lk...->k...", dmu_dx, dx_dc)
+        G = g.sum(axis=0)
+        term = permeability / mu * c / DK * (R * T * G)
+        driving = driving - term
+        dd_dg = dd_dg - (permeability / mu * c / DK * (R * T))[:, None]
+        dd_dc = dd_dc - permeability * R * T * G / DK[:, None] * (
+            eye / mu - c[:, None] * dmu_dc[None] / mu**2
+        )
+        dd_dT = dd_dT - term * (1 / T - dmu_dT / mu - dDK_dT / DK)
+    N = _solve_blocks(A, driving[:, None])[:, 0]
+
+    # dA/dc_k: x and the pressure (through D_ij) depend on c
+    dinverse_D_dc = (dinverse_D_dP * R * T)[:, :, None]  # same for every k
+    dA_dc = -dx_dc[:, None] * inverse_D[:, :, None] - x[:, None, None] * dinverse_D_dc
+    dA_dc[np.arange(n), np.arange(n)] = np.einsum(
+        "ijk...,j...->ik...", dinverse_D_dc, x
+    ) + np.einsum("ij...,jk...->ik...", inverse_D, dx_dc)
+    # dA/dT at fixed c: D_K(T) and D_ij(T, P = R T c_tot)
+    dinverse_D_dT_total = dinverse_D_dT + dinverse_D_dP * R * total
+    dA_dT = -x[:, None] * dinverse_D_dT_total
+    dA_dT[np.arange(n), np.arange(n)] = -dDK_dT / DK**2 + np.einsum(
+        "ij...,j...->i...", dinverse_D_dT_total, x
+    )
+
+    return {
+        "concentrations": _solve_blocks(A, dd_dc - np.einsum("ijk...,j...->ik...", dA_dc, N)),
+        "concentration_gradient": _solve_blocks(A, dd_dg),
+        "temperature": _solve_blocks(
+            A, (dd_dT - np.einsum("ij...,j...->i...", dA_dT, N))[:, None]
+        )[:, 0],
+    }
+
+
+class FluxGradients:
+    """
+    Gradients of the resolved-model ``flux`` of a transport model.
+
+    Mixed in before the base transport class, so :meth:`flux` wraps its flux law.
+    :meth:`flux_partials` gives the location-wise derivatives used to assemble
+    the cell Jacobian; the registered gradients expand them to full Jacobians.
+    Array temperatures must have the location shape ``concentrations.shape[1:]``.
+    """
+
+    def flux_partials(self, temperature, gas, concentrations, concentration_gradient):
+        """
+        Location-wise partial derivatives of :meth:`flux`.
+
+        Parameters
+        ----------
+        temperature : float or numpy.ndarray
+            temperature [K]
+        gas : nest.properties.Mixture
+            gas mixture
+        concentrations : numpy.ndarray
+            species concentrations [mol/m^3], shape ``(n,) + loc``
+        concentration_gradient : numpy.ndarray
+            concentration gradients [mol/m^4], same shape
+
+        Returns
+        -------
+        dict
+            ``"concentrations"``, ``"concentration_gradient"`` of shape
+            ``(n, n) + loc`` and ``"temperature"`` of shape ``(n,) + loc``
+        """
+        raise NotImplementedError(f"{type(self).__name__}.flux_partials")
+
+    @differentiable
+    def flux(self, temperature, gas, concentrations, concentration_gradient):
+        """
+        Species molar fluxes [mol/(m^2 s)], see the ``flux`` of the base transport model.
+
+        Parameters
+        ----------
+        temperature : float or numpy.ndarray
+            temperature [K]
+        gas : nest.properties.Mixture
+            gas mixture
+        concentrations : numpy.ndarray
+            species concentrations [mol/m^3], shape ``(n,) + loc``
+        concentration_gradient : numpy.ndarray
+            concentration gradients [mol/m^4], same shape
+
+        Returns
+        -------
+        numpy.ndarray
+            species molar fluxes, shape ``(n,) + loc``
+        """
+        return as_output(super().flux(temperature, gas, concentrations, concentration_gradient))
+
+    @flux.grad("concentrations")
+    def _flux_grad_concentrations(self, temperature, gas, concentrations, concentration_gradient):
+        r"""
+        :math:`\nabla_c` :meth:`~nest.grad.transports.FluxGradients.flux`
+
+        Returns
+        -------
+        numpy.ndarray
+            full Jacobian [1/(m s)], shape ``(n,) + loc + (n,) + loc``
+        """
+        block = self.flux_partials(temperature, gas, concentrations, concentration_gradient)
+        return as_output(_full_from_blocks(block["concentrations"]))
+
+    @flux.grad("concentration_gradient")
+    def _flux_grad_concentration_gradient(self, temperature, gas, concentrations, concentration_gradient):
+        r"""
+        :math:`\nabla_{\partial c / \partial x}` :meth:`~nest.grad.transports.FluxGradients.flux`
+
+        Returns
+        -------
+        numpy.ndarray
+            full Jacobian [m^2/s], shape ``(n,) + loc + (n,) + loc``
+        """
+        block = self.flux_partials(temperature, gas, concentrations, concentration_gradient)
+        return as_output(_full_from_blocks(block["concentration_gradient"]))
+
+    @flux.grad("temperature")
+    def _flux_grad_temperature(self, temperature, gas, concentrations, concentration_gradient):
+        r"""
+        :math:`\nabla_T` :meth:`~nest.grad.transports.FluxGradients.flux`
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(n,) + loc`` for a scalar temperature, else the full Jacobian
+            ``(n,) + loc + loc``
+        """
+        dT = self.flux_partials(temperature, gas, concentrations, concentration_gradient)["temperature"]
+        if np.ndim(temperature) == 0:
+            return as_output(dT)
+        loc = dT.shape[1:]
+        if np.shape(temperature) != loc:
+            raise NotImplementedError("full Jacobian for a broadcast temperature")
+        n, size = dT.shape[0], int(np.prod(loc, dtype=int))
+        full = np.zeros((n, size, size))
+        full[:, np.arange(size), np.arange(size)] = dT.reshape(n, size)
+        return as_output(full.reshape((n,) + loc + loc))
+
+
 class PorousTransport(transports.PorousTransport):
     """
     Gradients shared by the porous transport models (abstract, as the base class).
@@ -169,7 +421,7 @@ class NoTransportLoss(transports.NoTransportLoss, PorousTransport):
         return as_output(np.eye(size).reshape(np.shape(P) + np.shape(P)))
 
 
-class BinaryFick(transports.BinaryFick, PorousTransport):
+class BinaryFick(FluxGradients, transports.BinaryFick, PorousTransport):
     """
     Binary Fick diffusion with analytical gradients.
 
@@ -363,7 +615,44 @@ class BinaryFick(transports.BinaryFick, PorousTransport):
         return as_output(np.eye(n) - np.outer(column, np.ones(n)))
 
 
-class StefanMaxwell(transports.StefanMaxwell, PorousTransport):
+    def flux_partials(self, temperature, gas, concentrations, concentration_gradient):
+        """
+        Location-wise partial derivatives of :meth:`flux`, see :meth:`FluxGradients.flux_partials`.
+
+        Parameters
+        ----------
+        temperature : float or numpy.ndarray
+            temperature [K]
+        gas : nest.properties.Mixture
+            pure gas or binary mixture
+        concentrations : numpy.ndarray
+            species concentrations [mol/m^3], shape ``(n,) + loc``
+        concentration_gradient : numpy.ndarray
+            concentration gradients [mol/m^4], same shape
+
+        Returns
+        -------
+        dict
+            location-wise partial derivatives; ``N_i = -D_i(T, R T c_tot) dc_i/dx``
+        """
+        c = np.asarray(concentrations, dtype=float)
+        g = np.asarray(concentration_gradient, dtype=float)
+        n, loc = c.shape[0], c.shape[1:]
+        T = np.broadcast_to(np.asarray(temperature, dtype=float), loc)
+        total = c.sum(axis=0)
+        D, dD_dT, dD_dP = (
+            np.broadcast_to(term, c.shape)  # a pure gas broadcasts over the rows
+            for term in self._D_eff_terms(T, R * T * total, gas)
+        )
+        eye = np.eye(n).reshape((n, n) + (1,) * len(loc))
+        return {
+            "concentrations": np.broadcast_to((-g * dD_dP * R * T)[:, None], (n, n) + loc).copy(),
+            "concentration_gradient": -D[:, None] * eye,
+            "temperature": -g * (dD_dT + dD_dP * R * total),
+        }
+
+
+class StefanMaxwell(FluxGradients, transports.StefanMaxwell, PorousTransport):
     """
     Stefan-Maxwell transport; values as :class:`nest.transports.StefanMaxwell`.
 
@@ -478,9 +767,58 @@ class StefanMaxwell(transports.StefanMaxwell, PorousTransport):
         raise NotImplementedError("StefanMaxwell.dP_dl.grad_P")
 
 
-class DustyGas(transports.DustyGas, PorousTransport):
+    def flux_partials(self, temperature, gas, concentrations, concentration_gradient):
+        """
+        Location-wise partial derivatives of :meth:`flux`, see :meth:`FluxGradients.flux_partials`.
+
+        Parameters
+        ----------
+        temperature : float or numpy.ndarray
+            temperature [K]
+        gas : nest.properties.Mixture
+            gas mixture, any number of species
+        concentrations : numpy.ndarray
+            species concentrations [mol/m^3], shape ``(n,) + loc``
+        concentration_gradient : numpy.ndarray
+            concentration gradients [mol/m^4], same shape
+
+        Returns
+        -------
+        dict
+            location-wise partial derivatives
+        """
+        return _diffusion_flux_partials(
+            self, temperature, gas, concentrations, concentration_gradient, False
+        )
+
+
+class DustyGas(FluxGradients, transports.DustyGas, PorousTransport):
     """
     Dusty-Gas Model with analytical gradients.
 
     Same parameters as :class:`nest.transports.DustyGas`.
     """
+
+    def flux_partials(self, temperature, gas, concentrations, concentration_gradient):
+        """
+        Location-wise partial derivatives of :meth:`flux`, see :meth:`FluxGradients.flux_partials`.
+
+        Parameters
+        ----------
+        temperature : float or numpy.ndarray
+            temperature [K]
+        gas : nest.properties.Mixture
+            gas mixture; every species needs a viscosity
+        concentrations : numpy.ndarray
+            species concentrations [mol/m^3], shape ``(n,) + loc``
+        concentration_gradient : numpy.ndarray
+            concentration gradients [mol/m^4], same shape
+
+        Returns
+        -------
+        dict
+            location-wise partial derivatives
+        """
+        return _diffusion_flux_partials(
+            self, temperature, gas, concentrations, concentration_gradient, True
+        )

@@ -254,6 +254,79 @@ class Layer(layers.Layer):
         dh = self.degradation.ohm_deg.grad_m(self._material(ohm_deg))
         return as_output(np.asarray(j, dtype=float) * dh * self.conductivity.resistivity(T))
 
+    def _ohm_deg_terms(self, ohm_deg):
+        """
+        Thickness increase from ohmic degradation and its derivative, element-wise.
+
+        Parameters
+        ----------
+        ohm_deg : float, numpy.ndarray or None
+            material variable for ohmic degradation; None means ``degradation.m0``
+
+        Returns
+        -------
+        tuple
+            ``(delta_extra, d delta_extra / d ohm_deg)`` [m] and [m per material
+            unit], shaped like ``ohm_deg``; zeros without active ohmic degradation
+        """
+        m = np.asarray(self._material(ohm_deg), dtype=float)
+        if not self.degradation.ohm_active:
+            return np.zeros(m.shape), np.zeros(m.shape)
+        values = [
+            (self.degradation.ohm_deg(float(v)), self.degradation.ohm_deg.grad_m(float(v)))
+            for v in m.ravel()
+        ]
+        extra, slope = (np.reshape([v[k] for v in values], m.shape) for k in (0, 1))
+        return extra, slope
+
+    @differentiable
+    def asr(self, T, ohm_deg=None, **kwargs):
+        """
+        Area-specific resistance [Ohm m^2], see :meth:`nest.layers.Layer.asr`.
+
+        Parameters
+        ----------
+        T : float or numpy.ndarray
+            temperature [K]; an array gives one value per element
+        ohm_deg : float, numpy.ndarray or None
+            material variable for ohmic degradation, e.g. one per element; None
+            means ``degradation.m0``
+        **kwargs
+            not used (compatibility with the base call sites)
+
+        Returns
+        -------
+        float or numpy.ndarray
+            area-specific resistance [Ohm m^2]
+        """
+        return as_output(super().asr(T, ohm_deg=self._material(ohm_deg)))
+
+    @asr.grad("T")
+    def _asr_grad_T(self, T, ohm_deg=None, **kwargs):
+        r"""
+        :math:`\nabla_T` :meth:`~nest.grad.layers.Layer.asr`
+
+        Returns
+        -------
+        float or numpy.ndarray
+            derivative [Ohm m^2/K], element-wise
+        """
+        extra, _ = self._ohm_deg_terms(ohm_deg)
+        return as_output((self.delta + extra) * self.conductivity.resistivity.grad_T(T))
+
+    @asr.grad("ohm_deg")
+    def _asr_grad_ohm_deg(self, T, ohm_deg=None, **kwargs):
+        r"""
+        :math:`\nabla_{\omega}` :meth:`~nest.grad.layers.Layer.asr`
+
+        Returns
+        -------
+        float or numpy.ndarray
+            derivative per material unit, element-wise; 0 without active ohmic degradation
+        """
+        _, slope = self._ohm_deg_terms(ohm_deg)
+        return as_output(slope * self.conductivity.resistivity(T))
+
     def _act_partials(self, j, T, Ps, pol_deg):
         """
         Partial derivatives of the activation voltage.

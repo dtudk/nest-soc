@@ -120,5 +120,13 @@ CLASS_INPUTS = {
     layers.Layer: [{"T": T, "Ps": np.array([6.0e4, 4.0e4]), "pol_deg": 0.3, "ohm_deg": 1e-11}],
 }
 
+# asr also element-wise: one temperature and oxide thickness per element.
+METHOD_INPUTS = {
+    "Layer.asr": [
+        {"T": T, "ohm_deg": 1e-11},
+        {"T": np.array([950.0, 975.0, 1000.0]), "ohm_deg": np.array([1e-11, 2e-11, 3e-11])},
+    ],
+}
+
 # The oxide thickness squared [m^2] is small; use relative steps.
 STEP_FLOOR = {"ohm_deg": 1e-20}

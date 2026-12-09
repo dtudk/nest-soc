@@ -33,6 +33,11 @@ INSTANCES = {
     transports.NoTransportLoss: [transports.NoTransportLoss(**POROUS)],
     transports.BinaryFick: [transports.BinaryFick(**POROUS)],
     transports.StefanMaxwell: [transports.StefanMaxwell(**POROUS)],
+    # flux gradients of each resolved-model transport law
+    transports.FluxGradients: [
+        transports.BinaryFick(**POROUS), transports.StefanMaxwell(**POROUS),
+        transports.DustyGas(**POROUS),
+    ],
 }
 
 # One location: scalar T, 1-D flux and partial pressures (P is partial pressures for dP_dl
@@ -41,6 +46,17 @@ _BINARY = {
     "T": 950.0, "P": np.array([4.0e4, 6.0e4]), "gas": H2_H2O,
     "mol_flux": np.array([-0.02, 0.02]), "delta": 1e-3,
 }
+# Resolved-model flux: one location, and three locations [mol/m^3], [mol/m^4].
+_FLUX = {
+    "temperature": 950.0, "gas": H2_H2O, "concentrations": np.array([11.4, 1.3]),
+    "concentration_gradient": np.array([-500.0, 450.0]),
+}
+_FLUX_3 = {
+    **_FLUX,
+    "concentrations": np.array([[11.4, 9.0, 6.5], [1.3, 3.7, 6.2]]),
+    "concentration_gradient": np.array([[-500.0, -800.0, -300.0], [450.0, 820.0, 280.0]]),
+}
+
 CLASS_INPUTS = {
     transports.PorousTransport: [
         {**_BINARY, "T": np.array([600.0, 950.0, 1400.0]), "specie": species.H2},
@@ -55,6 +71,7 @@ CLASS_INPUTS = {
         {**_BINARY, "P": np.array([2.0e4, 8.0e4]), "gas": O2, "mol_flux": np.array([-0.005])},
     ],
     transports.StefanMaxwell: [_BINARY],
+    transports.FluxGradients: [_FLUX, _FLUX_3, {**_FLUX_3, "temperature": np.array([900.0, 950.0, 1000.0])}],
 }
 
 # sigma = inf for sigma0 = inf: no finite differences (checked in test_grad_layers.py).
