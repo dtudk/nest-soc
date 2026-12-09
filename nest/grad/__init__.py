@@ -6,12 +6,13 @@ import nest.grad.properties as properties
 import nest.grad.layers as layers
 import nest.grad.degradation as degradation
 import nest.grad.boundary as boundary
-import nest.grad.cell as cell
+
+# nest.grad.cell still builds on the channel-marching Cell that dev replaced with
+# nest.solvers; it is not exported until it is rewritten on the new residual.
 
 __all__ = [
     "properties",
     "layers",
     "degradation",
     "boundary",
-    "cell",
 ]

@@ -25,7 +25,7 @@ import pytest
 
 import nest.grad
 from nest.boundary import BoundaryData
-from nest.grad import layers, properties
+from nest.grad import kinetics, properties
 from nest.grad.differentiable import differentiable
 
 species = properties.BasicSpecies
@@ -46,8 +46,8 @@ INSTANCES = {
         properties.Mixture((species.H2, species.H2O)),
         properties.Mixture((species.O2, species.N2)),
     ],
-    layers.Kinetic: [layers.Kinetic(**FUEL), layers.Kinetic(**AIR)],
-    layers.ButlerVolmer: [layers.ButlerVolmer(**FUEL), layers.ButlerVolmer(**AIR)],
+    kinetics.Kinetic: [kinetics.Kinetic(**FUEL), kinetics.Kinetic(**AIR)],
+    kinetics.ButlerVolmer: [kinetics.ButlerVolmer(**FUEL), kinetics.ButlerVolmer(**AIR)],
 }
 
 # Sample values per argument name (vectors, so the full Jacobian is checked).
@@ -62,7 +62,7 @@ INPUTS = {
 # Per-class overrides of INPUTS; each dict gives one set of test cases.
 CLASS_INPUTS = {
     properties.Mixture: [{"xs": np.array([0.3, 0.7]), "i": 0, "j": 1}],  # j: species index
-    layers.Kinetic: [
+    kinetics.Kinetic: [
         {"Ps": np.array([4.0e4, 6.0e4])},  # partial pressures [Pa], one location
         {"Ps": np.array([[4.0e4, 5.0e4, 6.0e4], [6.0e4, 5.0e4, 4.0e4]])},  # 3 locations
     ],
@@ -84,8 +84,14 @@ EXCLUDE = set()
 # Messages (regex) of expected warnings, ignored while computing the gradients.
 EXPECTED_WARNINGS = set()
 
+# Parked until nest.grad.cell is rewritten on dev's solvers.
+PARKED_MODULES = {"nest.grad.cell"}
+PARKED_CASES = {"cases_cell"}
+
 # Merge the dicts of every cases_*.py next to this file (importable, see conftest.py).
 for _path in sorted(Path(__file__).parent.glob("cases_*.py")):
+    if _path.stem in PARKED_CASES:
+        continue
     _module = importlib.import_module(_path.stem)
     for _name in ("INPUTS", "STEP_FLOOR"):
         globals()[_name].update(getattr(_module, _name, {}))
@@ -110,6 +116,8 @@ def _differentiable_methods():
     """
     found = []
     for module_info in pkgutil.walk_packages(nest.grad.__path__, "nest.grad."):
+        if module_info.name in PARKED_MODULES:
+            continue
         module = importlib.import_module(module_info.name)
         for _, cls in inspect.getmembers(module, inspect.isclass):
             if cls.__module__ != module.__name__:

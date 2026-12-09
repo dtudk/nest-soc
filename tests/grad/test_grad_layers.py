@@ -10,7 +10,8 @@ import pytest
 
 from nest import layers as base_layers
 from nest import properties as base_properties
-from nest.grad import layers, properties
+from nest import transports as base_transports
+from nest.grad import kinetics, layers, properties, transports
 
 species = properties.BasicSpecies
 AIR = dict(
@@ -31,7 +32,7 @@ def _numerical(f, x):
     return np.stack(columns, axis=-1).reshape(np.shape(f(x)) + x.shape)
 
 
-@pytest.mark.parametrize("cls", [layers.Kinetic, layers.ButlerVolmer])
+@pytest.mark.parametrize("cls", [kinetics.Kinetic, kinetics.ButlerVolmer])
 def test_zero_pressure_of_inactive_species(cls):
     # N2 (p = 0, nu = 0) at zero pressure must not give 0/0 = NaN gradients.
     kinetic = cls(**AIR)
@@ -52,7 +53,7 @@ def test_zero_pressure_of_inactive_species(cls):
 
 def test_oxygen_only_gas_ignores_nitrogen():
     # O2-only kinetics with (O2, N2) pressures: V_nernst_half does not depend on N2.
-    kinetic = layers.Kinetic(**{**AIR, "gas": properties.Mixture((species.O2,)), "nu": [-0.5], "p": [0.22]})
+    kinetic = kinetics.Kinetic(**{**AIR, "gas": properties.Mixture((species.O2,)), "nu": [-0.5], "p": [0.22]})
     grad_1d = kinetic.V_nernst_half.grad_Ps(950.0, np.array([2.1e4, 7.9e4]))
     assert grad_1d[1] == 0.0
     grad_2d = kinetic.V_nernst_half.grad_Ps(950.0, np.array([[2.1e4, 3e4], [7.9e4, 7e4]]))
@@ -87,12 +88,12 @@ def test_binary_fick_matches_base(gas_species):
     J = np.array([-0.02, 0.02])[: len(gas_species)]
     args = (J, 950.0, P, gas, 1e-3)
     np.testing.assert_array_equal(
-        layers.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args), base_layers.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args)
+        transports.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args), base_transports.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args)
     )
 
 
 def test_stefan_maxwell_gradients_not_implemented():
-    transport = layers.StefanMaxwell(1e-6, 0.3, 3.0)
+    transport = transports.StefanMaxwell(1e-6, 0.3, 3.0)
     with pytest.raises(NotImplementedError):
         transport.dP_dl.grad_P(np.array([-0.02, 0.02]), 950.0, np.array([4e4, 6e4]),
                                properties.Mixture((species.H2, species.H2O)), 1e-3)

@@ -1,5 +1,5 @@
 """
-Gradient test cases for the transport and conductivity classes in ``nest.grad.layers``.
+Gradient test cases for the transport and conductivity classes in ``nest.grad.layers`` and ``nest.grad.transports``.
 
 Merged into ``test_gradients.py``; lists of ``INSTANCES`` and ``CLASS_INPUTS``
 extend the ones already there.
@@ -8,7 +8,7 @@ extend the ones already there.
 import numpy as np
 
 from nest import properties as base_properties
-from nest.grad import layers, properties
+from nest.grad import kinetics, layers, properties, transports
 
 species = properties.BasicSpecies
 H2_H2O = properties.Mixture((species.H2, species.H2O))
@@ -21,16 +21,18 @@ AIR_O2 = dict(
 POROUS = dict(dp=1e-6, epsilon=0.3, tau=3.0)
 
 INSTANCES = {
-    layers.Kinetic: [layers.Kinetic(**AIR_O2)],
-    layers.ButlerVolmer: [layers.ButlerVolmer(**AIR_O2)],
+    kinetics.Kinetic: [kinetics.Kinetic(**AIR_O2)],
+    kinetics.ButlerVolmer: [kinetics.ButlerVolmer(**AIR_O2)],
     layers.Conductivity: [
         layers.Conductivity(sigma0=3.34e4, E_act=8.6e4, theta=-1),
         layers.Conductivity(sigma0=1.0e5, E_act=1.0e4, theta=0),
         layers.Conductivity(),  # sigma0 = inf: no resistance
     ],
-    layers.PorousTransport: [layers.PorousTransport(**POROUS)],
-    layers.BinaryFick: [layers.BinaryFick(**POROUS)],
-    layers.StefanMaxwell: [layers.StefanMaxwell(**POROUS)],
+    # PorousTransport is abstract: its shared gradients are checked on a concrete model
+    transports.PorousTransport: [transports.NoTransportLoss(**POROUS)],
+    transports.NoTransportLoss: [transports.NoTransportLoss(**POROUS)],
+    transports.BinaryFick: [transports.BinaryFick(**POROUS)],
+    transports.StefanMaxwell: [transports.StefanMaxwell(**POROUS)],
 }
 
 # One location: scalar T, 1-D flux and partial pressures (P is partial pressures for dP_dl
@@ -40,10 +42,11 @@ _BINARY = {
     "mol_flux": np.array([-0.02, 0.02]), "delta": 1e-3,
 }
 CLASS_INPUTS = {
-    layers.PorousTransport: [
+    transports.PorousTransport: [
         {**_BINARY, "T": np.array([600.0, 950.0, 1400.0]), "specie": species.H2},
     ],
-    layers.BinaryFick: [
+    transports.NoTransportLoss: [_BINARY],
+    transports.BinaryFick: [
         _BINARY,
         # nest.properties gas (converted internally for the gradients)
         {**_BINARY, "gas": base_properties.Mixture(
@@ -51,7 +54,7 @@ CLASS_INPUTS = {
         # O2-only gas with (O2, N2) partial pressures: flux and D broadcast
         {**_BINARY, "P": np.array([2.0e4, 8.0e4]), "gas": O2, "mol_flux": np.array([-0.005])},
     ],
-    layers.StefanMaxwell: [_BINARY],
+    transports.StefanMaxwell: [_BINARY],
 }
 
 # sigma = inf for sigma0 = inf: no finite differences (checked in test_grad_layers.py).

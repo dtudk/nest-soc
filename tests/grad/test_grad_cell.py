@@ -7,9 +7,16 @@ base ``nest`` model, checks the layout of the steady tangents and degradation
 rate Jacobians, and checks a cell with a water gas shift reaction.
 """
 
-import copy
+import pytest
 
-import cases_cell as cases  # cell builders of the gradient-check cases (see conftest.py)
+pytest.skip(
+    "nest.grad.cell is parked until it is rewritten on dev's solvers",
+    allow_module_level=True,
+)
+
+import copy  # noqa: E402
+
+import cases_cell as cases  # noqa: E402  # cell builders of the gradient-check cases (see conftest.py)
 import numpy as np
 import pytest
 

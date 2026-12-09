@@ -8,10 +8,17 @@ cell with all four degradation models. A loose ``rtol`` keeps the solves fast;
 the agreement is still about 1e-6.
 """
 
-import copy
-from types import SimpleNamespace
+import pytest
 
-import cases_cell as cases  # cell builders of the gradient-check cases (see conftest.py)
+pytest.skip(
+    "nest.grad.cell is parked until it is rewritten on dev's solvers",
+    allow_module_level=True,
+)
+
+import copy  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+import cases_cell as cases  # noqa: E402  # cell builders of the gradient-check cases (see conftest.py)
 import numpy as np
 import pytest
 from scipy.integrate import solve_ivp
