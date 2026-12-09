@@ -256,6 +256,61 @@ def test_degradation_jacobian_matches_finite_differences(support):
     assert not np.any(d_f[:, -1]) and not np.any(d_j[:, -1])  # integrated power
 
 
+NI_AGGLOMERATION = dict(
+    psi_ed=0.4, psi_el=0.6, r0_ed=250e-9, r0_el=350e-9, epsilon=0.3, alpha=3.04e8, r_ed_max=500e-9,
+)
+
+
+def aged_cell(support=None):
+    # Every rate model kind: Ni agglomeration (gas, P), Cr poisoning (V), oxidation (eta_fuel, T)
+    return resolved_cell(
+        with_oxide=True, support=support,
+        degradation_fuel=degradation.NickelAgglomeration(**NI_AGGLOMERATION),
+        degradation_air=degradation.ChromiumPoison(**CHROMIUM),
+    )
+
+
+def aged_variables(model):
+    # Mid-life values: Ni radius 0.3 um, Cr ratio 0.9, oxide m = (2 um)^2
+    n_x = model.elements
+    y = model.initial_degradation()
+    rng = np.random.default_rng(4)
+    y[0: 2 * n_x: 2] = 0.3 * (1 + 0.05 * rng.random(n_x))
+    y[1: 2 * n_x: 2] = 0.9 * (1 + 0.05 * rng.random(n_x))
+    y[2 * n_x: 3 * n_x] = 4e-12 * (1 + 0.2 * rng.random(n_x))
+    y[-1] = 12.0
+    return y
+
+
+@pytest.mark.parametrize("support", [None, "coarse"])
+def test_degradation_rate_jacobian_matches_finite_differences(support):
+    model = aged_cell(support)
+    y = aged_variables(model)
+    point = boundary(T=PARAMETER_T)
+    state = _state(model, point, y)
+    partials = model.degradation_rate_jacobian(state, point, y, t=100.0)
+
+    def rate(state_vector=None, V=None, m=None, T=None, P=None):
+        moved = copy.copy(point)
+        moved.V = point.V if V is None else V
+        moved.T = point.T if T is None else T
+        moved.P = point.P if P is None else P
+        s = state if state_vector is None else state.from_vector(state_vector)
+        return model.degradation_rate(s, moved, y if m is None else m, 100.0)
+
+    x = state.to_vector()
+    error = _check_columns(partials["state"], lambda v: rate(state_vector=v), x, 1e-6 * np.maximum(np.abs(x), 1e-3))
+    assert error < 1e-5, f"state: {error:.2e}"
+    error = _check_columns(partials["y"], lambda m: rate(m=m), y, 1e-5 * np.abs(y))
+    assert error < 1e-5, f"y: {error:.2e}"
+    for name, value, step in (("voltage", point.V, 1e-6), ("T", point.T, 1e-3), ("P", point.P, 1.0)):
+        key = {"voltage": "V"}.get(name, name)
+        error = _check_columns(
+            partials[name][:, None], lambda v, key=key: rate(**{key: float(v[0])}), np.array([value]), [step]
+        )
+        assert error < 1e-5, f"{name}: {error:.2e}"
+
+
 def test_unsupported_cell_falls_back_with_warning():
     model = resolved_cell()
     model.energy_balance = True

@@ -7,11 +7,13 @@ import warnings
 from dataclasses import dataclass
 
 import numpy as np
+import scipy.integrate
+import scipy.optimize
 import scipy.sparse
 import scipy.sparse.linalg
 
 from nest.grad import boundary as grad_boundary
-from nest.solvers import steadystate
+from nest.solvers import steadystate, time_integrator
 from nest.solvers.steadystate import _VOLTAGE_SCALE, _SteadyProblem
 
 
@@ -441,3 +443,324 @@ class SteadyLinearization:
                 m = m + g_current @ d_j
             gradients["degradation"] = m
         return gradients
+
+
+class VoltageLimit:
+    """
+    Terminal event of :class:`AsymptoticSolver`: the steady voltage reaches a limit.
+
+    Differentiated exactly by :meth:`AsymptoticSolver.gradient`, also through the
+    boundary data (an event written as a plain function of (t, y) is differentiated
+    by central differences in t and y only).
+
+    Parameters
+    ----------
+    solver : AsymptoticSolver
+        solver whose steady states give the voltage
+    cell : nest.grad.cell.Cell
+        cell model
+    boundary : BoundaryData
+        operating point
+    limit : float
+        voltage limit [V]
+    mode : str, optional
+        "current" (default) or "voltage", as in the solve
+    direction : float, optional
+        solve_ivp event direction; default -1 (falling voltage)
+    """
+
+    terminal = True
+
+    def __init__(self, solver, cell, boundary, limit, mode="current", direction=-1.0):
+        self.solver, self.cell, self.boundary = solver, cell, boundary
+        self.limit, self.mode, self.direction = float(limit), mode, direction
+
+    def __call__(self, t, y):
+        """
+        Event function: steady voltage minus the limit.
+
+        Returns
+        -------
+        float
+            V(y) - limit [V]
+        """
+        result, _ = self.solver._steady_state(self.cell, self.boundary, self.mode, y)
+        return float(result.voltage) - self.limit
+
+    def partials(self, t, y):
+        """
+        Derivatives of the event function.
+
+        Returns
+        -------
+        tuple
+            ``(psi_t, psi_y, psi_theta)``; psi_theta in the layout of
+            :func:`nest.grad.boundary.flatten`
+        """
+        _, sens_y, sens_theta = self.solver._steady_sensitivities(self.cell, self.boundary, self.mode, y)
+        return 0.0, sens_y.voltage, sens_theta.voltage
+
+
+class AsymptoticSolver(time_integrator.AsymptoticSolver):
+    r"""
+    Quasi-steady degradation solver with adjoint gradients.
+
+    Same parameters as :class:`nest.solvers.time_integrator.AsymptoticSolver`; the
+    steady solver defaults to :class:`SteadyStateSolver` (analytical Jacobian).
+
+    Parameters
+    ----------
+    adjoint_t_min : float, optional
+        fraction of the final time below which the adjoint is not integrated: the
+        rest is added with the values there, since oxidation rates make the Jacobian
+        singular at t = 0. Default 1e-6.
+
+    Notes
+    -----
+    .. math:: \frac{d\lambda}{dt} = -J_y^T \lambda, \quad \frac{d\mu}{dt} = -J_\theta^T \lambda
+    """
+
+    def __init__(self, steady_solver=None, method="RK23", rtol=1e-3, atol=1e-6, adjoint_t_min=1e-6):
+        super().__init__(
+            SteadyStateSolver() if steady_solver is None else steady_solver,
+            method=method,
+            rtol=rtol,
+            atol=atol,
+        )
+        if not hasattr(self.steady_solver, "linearize"):
+            raise TypeError("the steady solver must be a nest.grad.solvers.SteadyStateSolver")
+        self.adjoint_t_min = adjoint_t_min
+
+    def _steady_sensitivities(self, cell, boundary, mode, y):
+        """
+        Steady state for y and its sensitivities to y and to the boundary data.
+
+        Returns
+        -------
+        tuple
+            ``(result, operating_point)`` of _steady_state, and the Sensitivity
+            objects w.r.t. y and θ
+        """
+        steady = self._steady_state(cell, boundary, mode, y)
+        linear = self.steady_solver.linearize(cell, boundary, steady[0], mode, y)
+        return steady, linear.degradation_sensitivity(), linear.boundary_sensitivity()
+
+    def reduced_jacobians(self, cell, boundary, mode, y, t=0.0):
+        r"""
+        Rates of the reduced dynamics and their Jacobians.
+
+        .. math:: J_y = \frac{\partial g}{\partial y} + \frac{\partial g}{\partial x}\frac{dx_{ss}}{dy}, \quad J_\theta = \frac{\partial g}{\partial \theta} + \frac{\partial g}{\partial x}\frac{dx_{ss}}{d\theta}
+
+        Parameters
+        ----------
+        cell : nest.grad.cell.Cell
+            cell model with nest.grad degradation models
+        boundary : BoundaryData
+            operating point (constant load)
+        mode : str
+            "current" or "voltage"
+        y : numpy.ndarray
+            material variables, then the integrated power density
+        t : float, optional
+            time [h]
+
+        Returns
+        -------
+        tuple
+            ``f`` (n_y,), ``J_y`` (n_y, n_y) and ``J_theta`` (n_y, len(θ)) in the
+            layout of :func:`nest.grad.boundary.flatten`
+        """
+        (result, point), sens_y, sens_theta = self._steady_sensitivities(cell, boundary, mode, y)
+        state = result.cell_state
+        rate = cell.degradation_rate_jacobian(state, point, y, t)
+        f = cell.degradation_rate(state, point, y, t)
+        J_y = rate["state"] @ sens_y.state + np.outer(rate["voltage"], sens_y.voltage) + rate["y"]
+        J_theta = rate["state"] @ sens_theta.state + np.outer(rate["voltage"], sens_theta.voltage)
+        for name in ("T", "P", "fuel_pressure", "air_pressure"):
+            J_theta[:, sens_theta.names[name]] += rate[name][:, None]
+        return f, J_y, J_theta
+
+    def _forward(self, cell, boundary, mode, time_final, options):
+        """
+        Forward solve with dense output, as solve does.
+
+        Returns
+        -------
+        scipy.integrate.OdeResult
+            solve_ivp result
+        """
+        self._state, self._voltage = None, None
+        settings = {"method": self.method, "rtol": self.rtol, "atol": self.atol}
+        settings.update(options or {})
+        events = settings.pop("events", None)
+        sol = scipy.integrate.solve_ivp(
+            lambda t, y: self.rhs(t, y, cell=cell, boundary=boundary, mode=mode),
+            (0.0, float(time_final)),
+            cell.initial_degradation(),
+            events=events,
+            dense_output=True,
+            **settings,
+        )
+        if sol.status == -1:
+            raise RuntimeError(f"Time integration failed: {sol.message}")
+        sol.event_functions = [] if events is None else ([events] if callable(events) else list(events))
+        return sol
+
+    @staticmethod
+    def _saturations(cell, sol):
+        """
+        Times where a Ni agglomeration radius reaches r_ed_max, after which its rate is 0.
+
+        Returns
+        -------
+        list
+            ``(time, slot)``, latest first
+        """
+        n_x, n_pol = cell.elements, cell.count_pol_deg()
+        crossings = []
+        i = 0
+        for electrode in (cell.electrode_fuel, cell.electrode_air):
+            model = electrode.degradation
+            if not model.pol_active:
+                continue
+            if hasattr(model, "r_ed_max"):
+                limit = model.r_ed_max * 1e6  # the material variable is in um
+                for e in range(n_x):
+                    slot = i + e * n_pol
+                    above = np.nonzero(sol.y[slot] > limit)[0]
+                    if above.size and above[0] > 0:
+                        k = above[0]
+                        time = scipy.optimize.brentq(
+                            lambda t, slot=slot: sol.sol(t)[slot] - limit, sol.t[k - 1], sol.t[k]
+                        )
+                        crossings.append((time, slot))
+            i += 1
+        return sorted(crossings, reverse=True)
+
+    def _event_end(self, cell, boundary, mode, sol, g_y, g_t, n_theta):
+        """
+        Adjoint end values at a terminal event (the end time moves with the parameters).
+
+        .. math:: \\kappa = \\frac{g_t + g_y f}{\\psi_t + \\psi_y f}
+
+        Returns
+        -------
+        tuple
+            ``(lambda, mu, index)``: adjoint values and the event that fired, or
+            ``(g_y, 0, None)`` without one
+        """
+        fired = [k for k, times in enumerate(sol.t_events or []) if len(times) and times[-1] == sol.t[-1]]
+        if sol.status != 1 or not fired:
+            return g_y, np.zeros(n_theta), None
+        index = fired[0]
+        event = sol.event_functions[index]
+        t, y = float(sol.t[-1]), sol.y[:, -1]
+        f = self.rhs(t, y, cell=cell, boundary=boundary, mode=mode)
+        if hasattr(event, "partials"):
+            psi_t, psi_y, psi_theta = event.partials(t, y)
+        else:
+            warnings.warn(
+                "terminal event: derivatives in t and y by central differences; "
+                "a dependence on the boundary data is not differentiated",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            h_t = 1e-6 * max(abs(t), 1.0)
+            psi_t = (event(t + h_t, y) - event(t - h_t, y)) / (2 * h_t)
+            steps = 1e-6 * np.maximum(np.abs(y), 1e-12)
+            psi_y = np.array(
+                [(event(t, y + h * e) - event(t, y - h * e)) / (2 * h) for h, e in zip(steps, np.eye(y.size))]
+            )
+            psi_theta = np.zeros(n_theta)
+        kappa = (g_t + g_y @ f) / (psi_t + psi_y @ f)
+        return g_y - kappa * psi_y, -kappa * np.asarray(psi_theta, dtype=float), index
+
+    def gradient(
+        self, cell, boundary, time_final, mode="current", objective_grad=None, objective_time_grad=0.0,
+        options=None,
+    ):
+        r"""
+        Adjoint gradient of an objective of the final degradation state.
+
+        The objective g(y(t_e), t_e) is taken at time_final, or at a terminal event
+        (options["events"]), whose time then moves with the parameters.
+
+        .. math:: \frac{dg}{d\theta} = \mu(0), \quad \frac{dg}{dy_0} = \lambda(0)
+
+        Parameters
+        ----------
+        cell : nest.grad.cell.Cell
+            isothermal cell model with nest.grad degradation models
+        boundary : BoundaryData
+            operating point (constant load)
+        time_final : float
+            final time [h]
+        mode : str, optional
+            "current" (default) or "voltage"
+        objective_grad : callable, optional
+            dg/dy at the final state, ``objective_grad(y)``; default: the integrated
+            power density (last entry of y)
+        objective_time_grad : float, optional
+            dg/dt at the final time, e.g. 1 for the lifetime to an event. Default 0.
+        options : dict, optional
+            solve_ivp options of the forward solve, as in solve (events: terminal
+            events; :class:`VoltageLimit` is differentiated exactly)
+
+        Returns
+        -------
+        dict
+            ``"theta"``: dg/dθ in the layout of :func:`nest.grad.boundary.flatten`;
+            ``"names"``: its slices by name; ``"initial"``: dg/dy0 (taken at
+            adjoint_t_min * time); ``"time"``: final or event time [h]; ``"y"``: final
+            state; ``"event"``: index of the terminal event, or None
+        """
+        if mode not in ("voltage", "current"):
+            raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
+        names = grad_boundary.theta_slices(boundary)
+        n_theta = sum(s.stop - s.start for s in names.values())
+        sol = self._forward(cell, boundary, mode, time_final, options)
+        t_end, y_end = float(sol.t[-1]), sol.y[:, -1].copy()
+        n_y = y_end.size
+        g_y = np.zeros(n_y)
+        g_y[-1] = 1.0
+        if objective_grad is not None:
+            g_y = np.asarray(objective_grad(y_end), dtype=float).reshape(n_y)
+        lam, mu, event = self._event_end(cell, boundary, mode, sol, g_y, float(objective_time_grad), n_theta)
+
+        cache = {}
+
+        def jacobians(t):
+            if t not in cache:
+                cache[t] = self.reduced_jacobians(cell, boundary, mode, sol.sol(t), t)[1:]
+            return cache[t]
+
+        # Backward in s = sqrt(t): the t^(-1/2) of J_y from oxidation cancels
+        def rhs(s, a):
+            J_y, J_theta = jacobians(s * s)
+            return -2 * s * np.concatenate((J_y.T @ a[:n_y], J_theta.T @ a[:n_y]))
+
+        t_eps = self.adjoint_t_min * t_end
+        g_scale = max(np.max(np.abs(lam)), np.finfo(float).tiny)
+        y_scale = np.maximum(np.max(np.abs(sol.y), axis=1), np.finfo(float).tiny)
+        backward = {
+            "method": "RK45",
+            "rtol": self.rtol,
+            "atol": self.rtol * g_scale * np.concatenate((y_scale[-1] / y_scale, np.full(n_theta, 1.0))),
+        }
+        a = np.concatenate((lam, mu))
+        top = t_end
+        for t_cross, slot in self._saturations(cell, sol) + [(t_eps, None)]:
+            if t_cross >= top:
+                continue
+            step = scipy.integrate.solve_ivp(rhs, (np.sqrt(top), np.sqrt(t_cross)), a, **backward)
+            if step.status == -1:
+                raise RuntimeError(f"adjoint solve failed: {step.message}")
+            a = step.y[:, -1].copy()
+            if slot is not None:
+                # The radius stops at r_ed_max: it no longer depends on its past
+                a[slot] = 0.0
+            top = t_cross
+        # (0, t_eps) with the values at t_eps
+        _, J_theta = jacobians(t_eps)
+        a[n_y:] += J_theta.T @ a[:n_y] * t_eps
+        return {"theta": a[n_y:], "names": names, "initial": a[:n_y], "time": t_end, "y": y_end, "event": event}

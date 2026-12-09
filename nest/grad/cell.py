@@ -6,6 +6,7 @@ import numpy as np
 import scipy.sparse
 
 from nest import cell, layers
+from nest.boundary import BoundaryData
 from nest.constants import R
 from nest.grad.layers import Layer, _require, interface_flux_jacobian
 
@@ -752,3 +753,151 @@ class Cell(cell.Cell):
             d_j[x, column] = d_current_d_R * slope
             k += 1
         return d_f, d_j
+
+    def degradation_rate_jacobian(self, state, boundary, y, t=0.0) -> dict:
+        r"""
+        Partial derivatives of :meth:`nest.cell.Cell.degradation_rate` (isothermal).
+
+        The degradation models must be ``nest.grad`` models (material_dt_partials).
+
+        .. math:: \frac{\partial g}{\partial (y_{state}, V, m, \theta)}, \quad \frac{dm}{dt} = g(y_{state}, V, m, \theta, t)
+
+        Parameters
+        ----------
+        state : CellState
+            cell state
+        boundary : BoundaryData
+            voltage [V] (boundary.V), temperature [K] and pressures [Pa]
+        y : numpy.ndarray
+            material variables, then the integrated power density
+        t : float, optional
+            time [h]
+
+        Returns
+        -------
+        dict
+            ``"state"`` (n_y, state length), ``"voltage"`` (n_y,), ``"y"`` (n_y, n_y), and
+            ``"T"``, ``"P"``, ``"fuel_pressure"``, ``"air_pressure"`` (n_y,), the last two
+            zero (the models see the pressures through P and the gas)
+        """
+        self._check_jacobian_support()
+        fuel, air = self.electrode_fuel, self.electrode_air
+        n_x, n_pol, n_ohm = self.elements, self.count_pol_deg(), self.count_ohm_deg()
+        y = np.asarray(y, dtype=float)
+        n_y = y.size
+        T, P, voltage = float(boundary.T), boundary.P, float(boundary.V)
+        indices, n_state = self._indices(state)
+        # Columns: state, V, y, T, P
+        i_V, i_y, i_T, i_P = n_state, n_state + 1 + np.arange(n_y), n_state + 1 + n_y, n_state + 2 + n_y
+        n_columns = n_state + 3 + n_y
+
+        def unit(column):
+            vector = np.zeros(n_columns)
+            vector[column] = 1.0
+            return vector
+
+        psi_f, psi_a, c_pf, c_pa = state.unpack_states()[:4]
+        resistance = np.broadcast_to(np.asarray(self.resistance(T, y), dtype=float), (n_x,))
+        driving = -voltage - psi_f[-1] + psi_a[0]
+        current = driving / resistance
+        c_f, c_a = c_pf[:, -1], c_pa[:, 0]
+        Ps_f, Ps_a = R * T * c_f, R * T * c_a
+        Vn_f, Vn_a = fuel.kinetic.V_nernst_half, air.kinetic.V_nernst_half
+        eta_f = psi_f[-1] - Vn_f(T, Ps_f)
+        eta_a = -(psi_a[0] + Vn_a(T, Ps_a))
+        dVf_dP, dVa_dP = np.asarray(Vn_f.grad_Ps(T, Ps_f)), np.asarray(Vn_a.grad_Ps(T, Ps_a))
+        dVf_dT = np.broadcast_to(np.asarray(Vn_f.grad_T(T, Ps_f)), (n_x,))
+        dVa_dT = np.broadcast_to(np.asarray(Vn_a.grad_T(T, Ps_a)), (n_x,))
+
+        # Resistance of each element: T and the ohm_deg of each electrolyte layer
+        dR_dT, d_ohm = self._resistance_partials(T, y)
+        ohm_columns = []
+        k = 0
+        for slope in d_ohm:
+            ohm_columns.append(None if slope is None else (n_pol * n_x + np.arange(n_x) * n_ohm + k, slope))
+            k += slope is not None
+
+        rows = np.zeros((n_y, n_columns))
+        mean_current = np.zeros(n_columns)
+        for e in range(n_x):
+            g_current = (-unit(indices["pf"][-1, e]) + unit(indices["pa"][0, e]) - unit(i_V)) / resistance[e]
+            g_resistance = dR_dT[e] * unit(i_T)
+            for entry in ohm_columns:
+                if entry is not None:
+                    g_resistance = g_resistance + entry[1][e] * unit(i_y[entry[0][e]])
+            g_current = g_current - current[e] / resistance[e] * g_resistance
+            mean_current += g_current / n_x
+            g_Ps_f = np.stack([R * T * unit(indices["cpf"][s, -1, e]) + R * c_f[s, e] * unit(i_T)
+                               for s in range(c_f.shape[0])])
+            g_eta_f = unit(indices["pf"][-1, e]) - dVf_dP[:, e] @ g_Ps_f - dVf_dT[e] * unit(i_T)
+            g_Ps_a = np.stack([R * T * unit(indices["cpa"][s, 0, e]) + R * c_a[s, e] * unit(i_T)
+                               for s in range(c_a.shape[0])])
+            g_eta_a = -unit(indices["pa"][0, e]) - dVa_dP[:, e] @ g_Ps_a - dVa_dT[e] * unit(i_T)
+
+            layer_state = BoundaryData(
+                V=0.0, j=current[e], n_fuel=Ps_f[:, e], n_air=Ps_a[:, e], T=T, P=P,
+                fuel_pressure=boundary.fuel_pressure, air_pressure=boundary.air_pressure,
+            )
+
+            def row(model, m, slot, g_V, eta_fuel=None):
+                partials = model.material_dt_partials(m, layer_state, t, eta_fuel=eta_fuel)
+                return (
+                    partials["m"] * unit(i_y[slot])
+                    + partials["T"] * unit(i_T)
+                    + partials["P"] * unit(i_P)
+                    + partials["j"] * g_current
+                    + partials["V"] * g_V
+                    + np.asarray(partials["n_fuel"], dtype=float) @ g_Ps_f
+                    + (0.0 if eta_fuel is None else partials["eta_fuel"] * g_eta_f)
+                )
+
+            i = 0
+            for electrode, eta, g_eta in ((fuel, eta_f[e], g_eta_f), (air, eta_a[e], g_eta_a)):
+                if electrode.degradation.pol_active:
+                    _require_partials(electrode.degradation)
+                    slot = i + e * n_pol
+                    layer_state.V = eta
+                    rows[slot] += row(electrode.degradation, y[slot], slot, g_eta)
+                    i += 1
+            i = 0
+            for layer in self.electrolyte:
+                if layer.degradation.ohm_active:
+                    _require_partials(layer.degradation)
+                    slot = n_pol * n_x + i + e * n_ohm
+                    m = y[slot]
+                    layer_state.V = layer.V_ohm(current[e], T, ohm_deg=m)
+                    g_V = (
+                        np.asarray(layer.V_ohm.grad_j(current[e], T, ohm_deg=m)) * g_current
+                        + np.asarray(layer.V_ohm.grad_T(current[e], T, ohm_deg=m)) * unit(i_T)
+                        + np.asarray(layer.V_ohm.grad_ohm_deg(current[e], T, ohm_deg=m)) * unit(i_y[slot])
+                    )
+                    rows[slot] += row(layer.degradation, m, slot, g_V, eta_fuel=eta_f[e])
+                    i += 1
+        # Integrated power density
+        rows[-1] = voltage * mean_current + np.mean(current) * unit(i_V)
+
+        zeros = np.zeros(n_y)
+        return {
+            "state": rows[:, :n_state],
+            "voltage": rows[:, i_V],
+            "y": rows[:, i_y],
+            "T": rows[:, i_T],
+            "P": rows[:, i_P],
+            "fuel_pressure": zeros,
+            "air_pressure": zeros.copy(),
+        }
+
+
+def _require_partials(model):
+    """
+    Raise unless a degradation model gives the partials of its rate.
+
+    Raises
+    ------
+    TypeError
+        for a model that is not a ``nest.grad`` degradation model
+    """
+    if not hasattr(model, "material_dt_partials"):
+        raise TypeError(
+            f"{type(model).__name__} has no rate gradients; use a nest.grad.degradation model"
+        )
