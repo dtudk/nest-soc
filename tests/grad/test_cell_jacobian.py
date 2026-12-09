@@ -107,8 +107,15 @@ def lumped_style_cell():
     )
 
 
-def boundary(V=0.8, j=2000.0, T=1000.0):
-    return BoundaryData(V=V, j=j, n_fuel=[2e-5, 3e-5], n_air=[1e-5, 4e-5], T=T, P=1e5)
+def boundary(V=0.8, j=2000.0, T=1000.0, air_scale=1.0):
+    n_air = [1e-5 * air_scale, 4e-5 * air_scale]
+    return BoundaryData(V=V, j=j, n_fuel=[2e-5, 3e-5], n_air=n_air, T=T, P=1e5)
+
+
+def boundary_for(model, **kwargs):
+    # With the energy balance, 20 times the air carries the heat away (else a few
+    # hundred kelvin of temperature rise, past the NASA polynomial range)
+    return boundary(air_scale=20.0 if model.energy_balance else 1.0, **kwargs)
 
 
 CELLS = {
@@ -122,7 +129,15 @@ CELLS = {
     "support_coarse": lambda: resolved_cell(support="coarse"),
     "support_fick": lambda: resolved_cell(support="fick"),
     "degraded_support": lambda: degraded_cell(support="coarse"),
+    "energy": lambda: _with_energy_balance(resolved_cell()),
+    "energy_degraded_support": lambda: _with_energy_balance(degraded_cell(support="coarse")),
+    "energy_lumped_style": lambda: _with_energy_balance(lumped_style_cell()),
 }
+
+
+def _with_energy_balance(model):
+    model.energy_balance = True
+    return model
 
 
 def _degradation(model):
@@ -139,8 +154,12 @@ def _degradation(model):
 def _problem(model, mode, degradation_y=None):
     # Scaled steady equations at the solver's starting state, as SteadyStateSolver.solve
     solver = SteadyStateSolver()
-    point = boundary()
+    point = boundary_for(model)
     template = solver.initial_state(model, point, current_density=float(point.j))
+    if model.energy_balance:
+        # Near a solution: from the starting guess the profile runs into the 3000 K clip
+        result = solver.solve(model, point, "current", degradation=degradation_y)
+        template, point.V = result.cell_state, result.voltage
     y_scale, residual_scale = solver._scales(model, point, template)
     problem = _SteadyProblem(
         cell=model, boundary=point, mode=mode, degradation=degradation_y, template=template,
@@ -149,10 +168,10 @@ def _problem(model, mode, degradation_y=None):
     )
     z = template.to_vector() / y_scale
     if mode == "current":
-        z = np.append(z, 0.8 / _VOLTAGE_SCALE)
+        z = np.append(z, point.V / _VOLTAGE_SCALE)
     # away from the starting guess, so no term is at a special value
     rng = np.random.default_rng(1)
-    z = z * (1 + 0.02 * rng.standard_normal(z.size))
+    z = z * (1 + (0.002 if model.energy_balance else 0.02) * rng.standard_normal(z.size))
     return problem, z
 
 
@@ -180,9 +199,9 @@ def test_jacobian_matches_finite_differences(name, mode):
 
 
 @pytest.mark.parametrize("mode", ["voltage", "current"])
-@pytest.mark.parametrize("name", ["resolved", "lumped_style", "support_coarse"])
+@pytest.mark.parametrize("name", ["resolved", "lumped_style", "support_coarse", "energy"])
 def test_steady_solve_matches_finite_difference_solve(name, mode):
-    point = boundary(V=0.8, j=2000.0)
+    point = boundary_for(CELLS[name](), V=0.8, j=2000.0)
     analytic = SteadyStateSolver(tol=1e-9).solve(CELLS[name](), point, mode)
     numerical = SteadyStateSolver(tol=1e-9, jacobian="finite_difference").solve(CELLS[name](), point, mode)
     np.testing.assert_allclose(analytic.voltage, numerical.voltage, rtol=1e-8)
@@ -222,11 +241,11 @@ def _check_columns(analytic, function, x0, steps):
     return np.max(error)
 
 
-@pytest.mark.parametrize("name", ["resolved", "infinite_sigma", "lumped_style", "support_coarse", "degraded_support"])
+@pytest.mark.parametrize("name", ["resolved", "infinite_sigma", "lumped_style", "support_coarse", "degraded_support", "energy", "energy_degraded_support"])
 def test_boundary_jacobian_matches_finite_differences(name):
     model = CELLS[name]()
     y = _degradation(model)
-    point = boundary(T=PARAMETER_T)
+    point = boundary_for(model, T=PARAMETER_T)
     state = _state(model, point, y)
     partials = model.boundary_jacobian(state, point, y)
     for attribute in ("V", "n_fuel", "n_air", "T", "P", "fuel_pressure", "air_pressure"):
@@ -238,16 +257,19 @@ def test_boundary_jacobian_matches_finite_differences(name):
             setattr(moved, attribute, float(x[0]) if scalar else x)
             return _f_and_j(model, state, moved, y)
 
-        steps = 1e-6 * np.maximum(np.abs(x0), 1e-3 if attribute == "V" else 1e-12)
+        relative = 1e-4 if attribute.startswith("n_") else 1e-5  # flows: cancellation at smaller steps
+        steps = relative * np.maximum(np.abs(x0), 1e-3 if attribute == "V" else 1e-12)
         error = _check_columns(np.vstack((d_f, d_j)), perturbed, x0, steps)
-        assert error < 1e-5, f"{attribute}: max row-relative error {error:.2e}"
+        assert error < (1e-4 if attribute.startswith("n_") else 1e-5), f"{attribute}: max row-relative error {error:.2e}"
 
 
+@pytest.mark.parametrize("energy_balance", [False, True])
 @pytest.mark.parametrize("support", [None, "same"])
-def test_degradation_jacobian_matches_finite_differences(support):
+def test_degradation_jacobian_matches_finite_differences(support, energy_balance):
     model = degraded_cell(support)
+    model.energy_balance = energy_balance
     y = _degradation(model)
-    point = boundary()
+    point = boundary_for(model)
     state = _state(model, point, y)
     d_f, d_j = model.degradation_jacobian(state, point, y)
     steps = 1e-4 * np.maximum(np.abs(y), 1e-9)  # smaller steps on the oxide thickness reach roundoff
@@ -282,11 +304,13 @@ def aged_variables(model):
     return y
 
 
+@pytest.mark.parametrize("energy_balance", [False, True])
 @pytest.mark.parametrize("support", [None, "coarse"])
-def test_degradation_rate_jacobian_matches_finite_differences(support):
+def test_degradation_rate_jacobian_matches_finite_differences(support, energy_balance):
     model = aged_cell(support)
+    model.energy_balance = energy_balance
     y = aged_variables(model)
-    point = boundary(T=PARAMETER_T)
+    point = boundary_for(model, T=PARAMETER_T)
     state = _state(model, point, y)
     partials = model.degradation_rate_jacobian(state, point, y, t=100.0)
 
@@ -312,8 +336,14 @@ def test_degradation_rate_jacobian_matches_finite_differences(support):
 
 
 def test_unsupported_cell_falls_back_with_warning():
-    model = resolved_cell()
-    model.energy_balance = True
+    from nest.cell import Cell as BaseCell
+
+    grad_model = resolved_cell()
+    model = BaseCell(
+        area=AREA, elements=grad_model.elements, electrode_fuel=grad_model.electrode_fuel,
+        electrolyte=grad_model.electrolyte, electrode_air=grad_model.electrode_air,
+        fuel_channel=CHANNEL, air_channel=CHANNEL,
+    )
     solver = SteadyStateSolver()
     with pytest.warns(UserWarning, match="analytic Jacobian not available"):
         solver.solve(model, boundary(), "voltage")

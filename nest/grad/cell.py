@@ -7,7 +7,7 @@ import scipy.sparse
 
 from nest import cell, layers
 from nest.boundary import BoundaryData
-from nest.constants import R
+from nest.constants import F, R
 from nest.grad.layers import Layer, _require, interface_flux_jacobian
 
 
@@ -178,17 +178,13 @@ class Cell(cell.Cell):
 
     def _check_jacobian_support(self):
         """
-        Raise for the model features the Jacobian does not cover yet.
+        Raise for a cell the Jacobians cannot describe.
 
         Raises
         ------
-        NotImplementedError
-            with the energy balance
         ValueError
             without channels
         """
-        if self.energy_balance:
-            raise NotImplementedError("state Jacobian with energy_balance")
         if self.fuel_channel is None or self.air_channel is None:
             raise ValueError("Transient model requires fuel_channel and air_channel")
 
@@ -240,20 +236,29 @@ class Cell(cell.Cell):
             the blocks used by the Jacobian methods
         """
         self._check_jacobian_support()
-        T = float(boundary.T)
-        if terms is None or terms.T != T:
-            terms = self.frozen_terms(T, degradation)
+        T_inlet = float(boundary.T)
+        if terms is None or terms.T != T_inlet:
+            terms = self.frozen_terms(T_inlet, degradation)
         fuel, air, support = self.electrode_fuel, self.electrode_air, self.fuel_support
         gas_f, gas_a = fuel.kinetic.gas, air.kinetic.gas
         psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = state.unpack_states()
         indices, size = self._indices(state)
         n_x = self.elements
 
-        resistance = np.broadcast_to(np.asarray(terms.resistance, dtype=float), (n_x,))
+        # Element temperatures T and channel-face temperatures T_faces, as in
+        # _voltage_state_derivative: the inlet temperature, or the energy-balance profile
+        if self.energy_balance:
+            T_faces = self.temperature_profile(state, boundary, degradation)
+            T = T_faces[:-1]
+            resistance = np.asarray(self.resistance(T, degradation), dtype=float)
+        else:
+            T = T_faces = T_inlet
+            resistance = np.asarray(terms.resistance, dtype=float)
+        resistance = np.broadcast_to(resistance, (n_x,))
         conductance = 1 / resistance
         current = (-boundary.V - psi_f[-1] + psi_a[0]) * conductance
-        seen_f = self.channel_electrode_concentrations(c_cf, boundary.n_fuel, boundary.fuel_pressure, T)
-        seen_a = self.channel_electrode_concentrations(c_ca, boundary.n_air, boundary.air_pressure, T)
+        seen_f = self.channel_electrode_concentrations(c_cf, boundary.n_fuel, boundary.fuel_pressure, T_inlet)
+        seen_a = self.channel_electrode_concentrations(c_ca, boundary.n_air, boundary.air_pressure, T_inlet)
 
         charge_f = fuel.charge_balance_jacobian(
             psi_f, c_pf, T, 1, end_current=current, pol_factor=terms.pol_factor_fuel
@@ -269,7 +274,8 @@ class Cell(cell.Cell):
         )
 
         lin = {
-            "T": T, "terms": terms, "indices": indices, "size": size, "boundary": boundary,
+            "T": T, "T_faces": T_faces, "T_inlet": T_inlet,
+            "terms": terms, "indices": indices, "size": size, "boundary": boundary, "degradation": degradation,
             "resistance": resistance, "conductance": conductance, "current": current,
             "charge_f": charge_f, "charge_a": charge_a,
         }
@@ -296,13 +302,14 @@ class Cell(cell.Cell):
         )
         lin["facing_a"] = (indices["cpa"], lin["gas_a"])
         lin["channel_f"] = self.channel_gas_balance_jacobian(
-            self.fuel_channel, c_cf, fuel_channel_flux, boundary.n_fuel, boundary.fuel_pressure, T
+            self.fuel_channel, c_cf, fuel_channel_flux, boundary.n_fuel, boundary.fuel_pressure, T_faces
         )
         lin["channel_a"] = self.channel_gas_balance_jacobian(
-            self.air_channel, c_ca, -flux_a[:, -1], boundary.n_air, boundary.air_pressure, T
+            self.air_channel, c_ca, -flux_a[:, -1], boundary.n_air, boundary.air_pressure, T_faces
         )
-        lin["inlet_f"] = self._inlet_concentrations(boundary.n_fuel, boundary.fuel_pressure, T)
-        lin["inlet_a"] = self._inlet_concentrations(boundary.n_air, boundary.air_pressure, T)
+        lin["inlet_f"] = self._inlet_concentrations(boundary.n_fuel, boundary.fuel_pressure, T_inlet)
+        lin["inlet_a"] = self._inlet_concentrations(boundary.n_air, boundary.air_pressure, T_inlet)
+        lin["temperature_profile"] = self.temperature_profile_jacobian(state, boundary, degradation)
         return lin
 
     @staticmethod
@@ -325,9 +332,9 @@ class Cell(cell.Cell):
 
     def local_current_jacobian(self, state, boundary, degradation=None, terms=None):
         r"""
-        Derivatives of :meth:`nest.cell.Cell.local_current` (isothermal).
+        Derivatives of :meth:`nest.cell.Cell.local_current`.
 
-        .. math:: j_k = \frac{\psi_{a,k}^{(0)} - \psi_{f,k}^{(-1)} - V}{R}
+        .. math:: j_k = \frac{\psi_{a,k}^{(0)} - \psi_{f,k}^{(-1)} - V}{R(T_k)}
 
         Parameters
         ----------
@@ -348,21 +355,36 @@ class Cell(cell.Cell):
         """
         self._check_jacobian_support()
         T = float(boundary.T)
-        if terms is None or terms.T != T:
-            terms = self.frozen_terms(T, degradation)
         n_x = self.elements
-        conductance = 1 / np.broadcast_to(terms.resistance, (n_x,))
         indices, size = self._indices(state)
+        if self.energy_balance:
+            T_elements = self.temperature_profile(state, boundary, degradation)[:-1]
+            resistance = np.broadcast_to(np.asarray(self.resistance(T_elements, degradation)), (n_x,))
+        else:
+            if terms is None or terms.T != T:
+                terms = self.frozen_terms(T, degradation)
+            resistance = np.broadcast_to(terms.resistance, (n_x,))
+        conductance = 1 / resistance
         rows = np.concatenate((np.arange(n_x), np.arange(n_x)))
         columns = np.concatenate((indices["pf"][-1], indices["pa"][0]))
         values = np.concatenate((-conductance, conductance))
-        return scipy.sparse.csr_matrix((values, (rows, columns)), shape=(n_x, size)), -conductance
+        d_state = scipy.sparse.csr_matrix((values, (rows, columns)), shape=(n_x, size))
+        d_voltage = -conductance
+        if self.energy_balance:
+            # Each element's resistance at its temperature, which the upstream currents set
+            profile = self.temperature_profile_jacobian(state, boundary, degradation)
+            dR_dT, _ = self._resistance_partials(T_elements, degradation)
+            current = (-boundary.V - state.fuel_electrode_potentials[-1] + state.air_electrode_potentials[0]) / resistance
+            j_T = -current / resistance * dR_dT  # (n_x,)
+            d_state = d_state + scipy.sparse.csr_matrix(j_T[:, None] * profile["state"][:n_x])
+            d_voltage = d_voltage + j_T * profile["V"][:n_x]
+        return d_state, d_voltage
 
     def channel_gas_balance_jacobian(
         self, geometry, concentrations, electrode_flux, inlet_flows, pressure, T
     ):
         r"""
-        Partial derivatives of :meth:`nest.cell.Cell.channel_gas_balance` (isothermal).
+        Partial derivatives of :meth:`nest.cell.Cell.channel_gas_balance`.
 
         .. math:: \frac{dc}{dt} = -\frac{d(u c)}{dx} - \frac{w_{active}}{A_{channel}} N
 
@@ -378,8 +400,8 @@ class Cell(cell.Cell):
             inlet species molar flows [mol/s]
         pressure : float
             channel pressure [Pa]
-        T : float
-            temperature [K]
+        T : float or numpy.ndarray
+            temperature [K], or of each face (n_x + 1,): the inlet, then each outlet
 
         Returns
         -------
@@ -387,14 +409,16 @@ class Cell(cell.Cell):
             derivatives of dc/dt: ``"concentrations"`` and ``"electrode_flux"`` (S, n_x,
             S, n_x) [1/s, 1/m], the flux part lower triangular along the channel
             (upstream exchange changes the velocity); ``"inlet_flows"`` (S, n_x, S);
-            ``"pressure"`` and ``"temperature"`` (S, n_x)
+            ``"pressure"`` (S, n_x); ``"temperature_faces"`` (S, n_x, n_x + 1) w.r.t.
+            each face temperature
         """
         c = np.asarray(concentrations, dtype=float)
         n_species, n_x = c.shape
         spacing = geometry.length / n_x
         width_active = self.area / geometry.length
         channel_area = geometry.width * geometry.height
-        total = pressure / (R * float(T))
+        T_faces = np.broadcast_to(np.asarray(T, dtype=float), (n_x + 1,))
+        total = pressure / (R * T_faces)  # at each face
         inlet_flow = np.sum(inlet_flows)
         flow = np.concatenate(
             ([inlet_flow], inlet_flow - np.cumsum(width_active * spacing * np.sum(electrode_flux, axis=0)))
@@ -409,11 +433,11 @@ class Cell(cell.Cell):
 
         # molar_flux[s, k] = velocity[k] c[s, k-1] (k >= 1); velocity[k] falls with the
         # flux of every element upstream of face k
-        rate = width_active * spacing / (total * channel_area)
+        rate = width_active * spacing / (total * channel_area)  # at each face
         faces = np.arange(n_x + 1)
         upstream = (x[None, :] < faces[:, None]).astype(float)  # (n_x + 1, n_x): y < k
         c_before = np.concatenate((np.zeros((n_species, 1)), c), axis=1)  # c[s, k-1], 0 at k = 0
-        d_molar_flux = -rate * c_before[:, :, None] * upstream[None]  # (S, n_x + 1, n_x)
+        d_molar_flux = -(rate[:, None] * upstream)[None] * c_before[:, :, None]  # (S, n_x + 1, n_x)
         d_rate = -(d_molar_flux[:, 1:] - d_molar_flux[:, :-1]) / spacing  # (S, n_x, n_x)
         d_flux = np.broadcast_to(d_rate[:, :, None, :], (n_species, n_x, n_species, n_x)).copy()
         for s in range(n_species):
@@ -424,16 +448,22 @@ class Cell(cell.Cell):
         molar_flux = velocity[1:] * c  # faces 1..n_x
         upstream_flux = np.concatenate((np.zeros((n_species, 1)), molar_flux[:, :-1]), axis=1)
         d_scale = -(molar_flux - upstream_flux) / spacing  # d(dc/dt) per unit relative velocity
-        c_upstream = np.concatenate((np.zeros((n_species, 1)), c[:, :-1]), axis=1)
+        # d(inlet_flows): the velocity of face k grows with 1 / total_k
+        per_flow = c / (total[1:] * channel_area)  # dF_k/dn, faces 1..n_x
+        upstream_per_flow = np.concatenate((np.zeros((n_species, 1)), per_flow[:, :-1]), axis=1)
         d_inlet = np.zeros((n_species, n_x, n_species))
-        d_inlet += (-(c - c_upstream) / (total * channel_area * spacing))[:, :, None]
+        d_inlet += (-(per_flow - upstream_per_flow) / spacing)[:, :, None]
         d_inlet[:, 0, :] += np.eye(n_species) / (channel_area * spacing)
+        # Face k >= 1 carries velocity_k c ~ T_k: dF_k/dT_k = F_k / T_k
+        d_T = np.zeros((n_species, n_x, n_x + 1))
+        d_T[:, x, x + 1] = -molar_flux / T_faces[1:] / spacing
+        d_T[:, x[1:], x[1:]] += molar_flux[:, :-1] / T_faces[1:-1] / spacing
         return {
             "concentrations": d_c,
             "electrode_flux": d_flux,
             "inlet_flows": d_inlet,
             "pressure": -d_scale / pressure,
-            "temperature": d_scale / float(T),
+            "temperature_faces": d_T,
         }
 
     def state_derivative_jacobian(self, state, boundary, degradation=None, terms=None):
@@ -518,6 +548,14 @@ class Cell(cell.Cell):
                 np.einsum("sxty,tuy->sxuy", d_exchange, gas_layer["flux_channel"][:, face]),
             )
 
+        if self.energy_balance:
+            # Element temperatures follow the currents of every upstream element
+            profile, (F_T, _) = self._temperature_chain(lin, self._parameter_columns(lin))
+            used = np.nonzero(np.any(profile["state"] != 0, axis=0))[0]
+            block = F_T @ profile["state"][:, used]  # (size, used)
+            jacobian.add(np.arange(lin["size"])[:, None], used[None, :], block)
+            d_voltage = d_voltage + F_T @ profile["V"]
+
         return jacobian.matrix(), d_voltage
 
     @staticmethod
@@ -547,8 +585,9 @@ class Cell(cell.Cell):
         -------
         dict
             ``"resistance"``, ``"pol_factor_fuel"``, ``"pol_factor_air"`` (size, n_x):
-            per element; ``"temperature"`` (size,): at fixed resistance and inlet
-            concentrations; ``"inlet_fuel"``, ``"inlet_air"`` (size, S): w.r.t. the
+            per element; ``"temperature_faces"`` (size, n_x + 1): w.r.t. the temperature
+            of each channel face (element k is at face k), the resistance included, at
+            fixed inlet concentrations; ``"inlet_fuel"``, ``"inlet_air"`` (size, S): w.r.t. the
             inlet concentrations seen by the facing layer; ``"flows_fuel"``,
             ``"flows_air"`` (size, S) and ``"pressure_fuel"``, ``"pressure_air"``
             (size,): through the channel convection only
@@ -575,8 +614,8 @@ class Cell(cell.Cell):
             _scatter(column, i_c, sign * gas_jac["source"] * charge["source_pol_factor"])
             columns[key] = column
 
-        # Temperature, at fixed resistance and inlet concentrations
-        temperature = np.zeros(size)
+        # Temperature of each element (layers act element by element), and its resistance
+        temperature = np.zeros((size, n_x))
         _scatter(temperature, i["pf"], charge_f["temperature"])
         _scatter(temperature, i["pa"], charge_a["temperature"])
         _scatter(temperature, i["cpf"], gas_f["temperature"] + gas_f["source"] * charge_f["source_temperature"])
@@ -586,16 +625,18 @@ class Cell(cell.Cell):
             _scatter(temperature, i["cps"], gas_s["temperature"])
             _scatter(temperature, i["cpf"][:, 0], gas_f["boundary_flux"] * interface["temperature"])
             _scatter(temperature, i["cps"][:, -1], -gas_s["boundary_flux"] * interface["temperature"])
+        dR_dT, _ = self._resistance_partials(lin["T"], lin["degradation"])
+        temperature += resistance * dR_dT
+        # Faces: element k is at face k; the channels see every face
+        temperature = np.hstack((temperature, np.zeros((size, 1))))
 
         for name, (i_channel, channel, (i_layer, gas_layer), face, sign, _) in zip(
             ("fuel", "air"), self._channel_sides(lin)
         ):
             d_exchange = sign * channel["electrode_flux"]
-            _scatter(
-                temperature,
-                i_channel,
-                channel["temperature"]
-                + np.einsum("sxty,ty->sx", d_exchange, gas_layer["flux_temperature"][:, face]),
+            temperature[i_channel] += channel["temperature_faces"]
+            temperature[i_channel, :n_x] += np.einsum(
+                "sxty,ty->sxy", d_exchange, np.broadcast_to(gas_layer["flux_temperature"][:, face], (len(d_exchange), n_x))
             )
             # Inlet concentrations: half of the gas the first element sees
             n_species = i_channel.shape[0]
@@ -610,8 +651,25 @@ class Cell(cell.Cell):
             pressure = np.zeros(size)
             pressure[i_channel] += channel["pressure"]
             columns[f"pressure_{name}"] = pressure
-        columns["temperature"] = temperature
+        columns["temperature_faces"] = temperature
         return columns
+
+    def _temperature_chain(self, lin, columns):
+        """
+        Effects through the face temperatures of the energy balance.
+
+        Returns
+        -------
+        tuple
+            ``dT_faces`` (temperature_profile_jacobian) and ``(F_T, j_T)``: the
+            derivatives of the state equations (size, n_x + 1) and of the local
+            currents (n_x, n_x + 1) w.r.t. the face temperatures
+        """
+        n_x = self.elements
+        dR_dT, _ = self._resistance_partials(lin["T"], lin["degradation"])
+        j_T = np.zeros((n_x, n_x + 1))
+        j_T[np.arange(n_x), np.arange(n_x)] = -lin["current"] / lin["resistance"] * dR_dT
+        return lin["temperature_profile"], (columns["temperature_faces"], j_T)
 
     def _resistance_partials(self, T, degradation):
         """
@@ -662,34 +720,34 @@ class Cell(cell.Cell):
         """
         lin = self._linearize(state, boundary, degradation, terms)
         columns = self._parameter_columns(lin)
-        size, n_x, T = lin["size"], self.elements, lin["T"]
-        d_current_d_R = -lin["current"] / lin["resistance"]
+        size, n_x = lin["size"], self.elements
+        profile, (F_T, j_T) = self._temperature_chain(lin, columns)
 
         i = lin["indices"]
         d_voltage = np.zeros(size)
         _scatter(d_voltage, i["pf"], -lin["charge_f"]["end_current"] * lin["conductance"])
         _scatter(d_voltage, i["pa"], -lin["charge_a"]["start_current"] * lin["conductance"])
-        dR_dT, _ = self._resistance_partials(T, degradation)
         inlet_f, inlet_a = lin["inlet_f"], lin["inlet_a"]
         d_T = (
-            columns["temperature"]
-            + columns["resistance"] @ dR_dT
+            F_T @ profile["T"]
             + columns["inlet_fuel"] @ inlet_f["temperature"]
             + columns["inlet_air"] @ inlet_a["temperature"]
         )
-        n_fuel, n_air = np.size(boundary.n_fuel), np.size(boundary.n_air)
         return {
-            "V": (d_voltage[:, None], -lin["conductance"][:, None]),
+            "V": (
+                (d_voltage + F_T @ profile["V"])[:, None],
+                (-lin["conductance"] + j_T @ profile["V"])[:, None],
+            ),
             "j": (np.zeros((size, 1)), np.zeros((n_x, 1))),
             "n_fuel": (
-                columns["inlet_fuel"] @ inlet_f["flows"] + columns["flows_fuel"],
-                np.zeros((n_x, n_fuel)),
+                columns["inlet_fuel"] @ inlet_f["flows"] + columns["flows_fuel"] + F_T @ profile["n_fuel"],
+                j_T @ profile["n_fuel"],
             ),
             "n_air": (
-                columns["inlet_air"] @ inlet_a["flows"] + columns["flows_air"],
-                np.zeros((n_x, n_air)),
+                columns["inlet_air"] @ inlet_a["flows"] + columns["flows_air"] + F_T @ profile["n_air"],
+                j_T @ profile["n_air"],
             ),
-            "T": (d_T[:, None], (d_current_d_R * dR_dT)[:, None]),
+            "T": (d_T[:, None], (j_T @ profile["T"])[:, None]),
             "P": (np.zeros((size, 1)), np.zeros((n_x, 1))),
             "fuel_pressure": (
                 (columns["inlet_fuel"] @ inlet_f["pressure"] + columns["pressure_fuel"])[:, None],
@@ -752,13 +810,22 @@ class Cell(cell.Cell):
             d_f[:, column] = columns["resistance"] * slope
             d_j[x, column] = d_current_d_R * slope
             k += 1
+        if self.energy_balance:
+            profile, (F_T, j_T) = self._temperature_chain(lin, columns)
+            d_T = profile["degradation"]
+            if d_T.shape[1] < y.size:  # without the trailing integrated power
+                d_T = np.hstack((d_T, np.zeros((n_x + 1, y.size - d_T.shape[1]))))
+            d_f += F_T @ d_T
+            d_j += j_T @ d_T
         return d_f, d_j
 
     def degradation_rate_jacobian(self, state, boundary, y, t=0.0) -> dict:
         r"""
-        Partial derivatives of :meth:`nest.cell.Cell.degradation_rate` (isothermal).
+        Partial derivatives of :meth:`nest.cell.Cell.degradation_rate`.
 
         The degradation models must be ``nest.grad`` models (material_dt_partials).
+        With the energy balance, the element temperatures follow the state, the
+        voltage, the inlet data and y (:meth:`temperature_profile_jacobian`).
 
         .. math:: \frac{\partial g}{\partial (y_{state}, V, m, \theta)}, \quad \frac{dm}{dt} = g(y_{state}, V, m, \theta, t)
 
@@ -776,20 +843,28 @@ class Cell(cell.Cell):
         Returns
         -------
         dict
-            ``"state"`` (n_y, state length), ``"voltage"`` (n_y,), ``"y"`` (n_y, n_y), and
-            ``"T"``, ``"P"``, ``"fuel_pressure"``, ``"air_pressure"`` (n_y,), the last two
-            zero (the models see the pressures through P and the gas)
+            ``"state"`` (n_y, state length), ``"voltage"`` (n_y,), ``"y"`` (n_y, n_y),
+            ``"T"`` and ``"P"`` (n_y,), ``"n_fuel"`` and ``"n_air"`` (n_y, n_species), zero
+            without the energy balance, and ``"fuel_pressure"``, ``"air_pressure"``
+            (n_y,), zero (the models see the pressures through P and the gas)
         """
         self._check_jacobian_support()
         fuel, air = self.electrode_fuel, self.electrode_air
         n_x, n_pol, n_ohm = self.elements, self.count_pol_deg(), self.count_ohm_deg()
         y = np.asarray(y, dtype=float)
         n_y = y.size
-        T, P, voltage = float(boundary.T), boundary.P, float(boundary.V)
+        P, voltage = boundary.P, float(boundary.V)
+        # Element temperatures: the inlet temperature, or the energy-balance profile
+        T = (
+            self.temperature_profile(state, boundary, y)[:-1]
+            if self.energy_balance
+            else np.full(n_x, float(boundary.T))
+        )
         indices, n_state = self._indices(state)
-        # Columns: state, V, y, T, P
-        i_V, i_y, i_T, i_P = n_state, n_state + 1 + np.arange(n_y), n_state + 1 + n_y, n_state + 2 + n_y
-        n_columns = n_state + 3 + n_y
+        # Columns: state, V, y, the temperature of each element, P
+        i_V, i_y = n_state, n_state + 1 + np.arange(n_y)
+        i_T, i_P = n_state + 1 + n_y + np.arange(n_x), n_state + 1 + n_y + n_x
+        n_columns = n_state + 2 + n_y + n_x
 
         def unit(column):
             vector = np.zeros(n_columns)
@@ -821,21 +896,22 @@ class Cell(cell.Cell):
         mean_current = np.zeros(n_columns)
         for e in range(n_x):
             g_current = (-unit(indices["pf"][-1, e]) + unit(indices["pa"][0, e]) - unit(i_V)) / resistance[e]
-            g_resistance = dR_dT[e] * unit(i_T)
+            g_resistance = dR_dT[e] * unit(i_T[e])
             for entry in ohm_columns:
                 if entry is not None:
                     g_resistance = g_resistance + entry[1][e] * unit(i_y[entry[0][e]])
             g_current = g_current - current[e] / resistance[e] * g_resistance
             mean_current += g_current / n_x
-            g_Ps_f = np.stack([R * T * unit(indices["cpf"][s, -1, e]) + R * c_f[s, e] * unit(i_T)
+            T_e, g_T = float(T[e]), unit(i_T[e])
+            g_Ps_f = np.stack([R * T_e * unit(indices["cpf"][s, -1, e]) + R * c_f[s, e] * g_T
                                for s in range(c_f.shape[0])])
-            g_eta_f = unit(indices["pf"][-1, e]) - dVf_dP[:, e] @ g_Ps_f - dVf_dT[e] * unit(i_T)
-            g_Ps_a = np.stack([R * T * unit(indices["cpa"][s, 0, e]) + R * c_a[s, e] * unit(i_T)
+            g_eta_f = unit(indices["pf"][-1, e]) - dVf_dP[:, e] @ g_Ps_f - dVf_dT[e] * g_T
+            g_Ps_a = np.stack([R * T_e * unit(indices["cpa"][s, 0, e]) + R * c_a[s, e] * g_T
                                for s in range(c_a.shape[0])])
-            g_eta_a = -unit(indices["pa"][0, e]) - dVa_dP[:, e] @ g_Ps_a - dVa_dT[e] * unit(i_T)
+            g_eta_a = -unit(indices["pa"][0, e]) - dVa_dP[:, e] @ g_Ps_a - dVa_dT[e] * g_T
 
             layer_state = BoundaryData(
-                V=0.0, j=current[e], n_fuel=Ps_f[:, e], n_air=Ps_a[:, e], T=T, P=P,
+                V=0.0, j=current[e], n_fuel=Ps_f[:, e], n_air=Ps_a[:, e], T=T_e, P=P,
                 fuel_pressure=boundary.fuel_pressure, air_pressure=boundary.air_pressure,
             )
 
@@ -843,7 +919,7 @@ class Cell(cell.Cell):
                 partials = model.material_dt_partials(m, layer_state, t, eta_fuel=eta_fuel)
                 return (
                     partials["m"] * unit(i_y[slot])
-                    + partials["T"] * unit(i_T)
+                    + partials["T"] * g_T
                     + partials["P"] * unit(i_P)
                     + partials["j"] * g_current
                     + partials["V"] * g_V
@@ -865,28 +941,167 @@ class Cell(cell.Cell):
                     _require_partials(layer.degradation)
                     slot = n_pol * n_x + i + e * n_ohm
                     m = y[slot]
-                    layer_state.V = layer.V_ohm(current[e], T, ohm_deg=m)
+                    layer_state.V = layer.V_ohm(current[e], T_e, ohm_deg=m)
                     g_V = (
-                        np.asarray(layer.V_ohm.grad_j(current[e], T, ohm_deg=m)) * g_current
-                        + np.asarray(layer.V_ohm.grad_T(current[e], T, ohm_deg=m)) * unit(i_T)
-                        + np.asarray(layer.V_ohm.grad_ohm_deg(current[e], T, ohm_deg=m)) * unit(i_y[slot])
+                        np.asarray(layer.V_ohm.grad_j(current[e], T_e, ohm_deg=m)) * g_current
+                        + np.asarray(layer.V_ohm.grad_T(current[e], T_e, ohm_deg=m)) * g_T
+                        + np.asarray(layer.V_ohm.grad_ohm_deg(current[e], T_e, ohm_deg=m)) * unit(i_y[slot])
                     )
                     rows[slot] += row(layer.degradation, m, slot, g_V, eta_fuel=eta_f[e])
                     i += 1
         # Integrated power density
         rows[-1] = voltage * mean_current + np.mean(current) * unit(i_V)
 
+        # The element temperatures: the inlet one, or the profile of the energy balance
+        rows_T = rows[:, i_T]
+        profile = self.temperature_profile_jacobian(state, boundary, y)
+        d_y = rows[:, i_y]
+        if profile["degradation"] is not None:
+            d_y = d_y + rows_T @ profile["degradation"][:n_x]
         zeros = np.zeros(n_y)
         return {
-            "state": rows[:, :n_state],
-            "voltage": rows[:, i_V],
-            "y": rows[:, i_y],
-            "T": rows[:, i_T],
+            "state": rows[:, :n_state] + rows_T @ profile["state"][:n_x],
+            "voltage": rows[:, i_V] + rows_T @ profile["V"][:n_x],
+            "y": d_y,
+            "T": rows_T @ profile["T"][:n_x],
             "P": rows[:, i_P],
+            "n_fuel": rows_T @ profile["n_fuel"][:n_x],
+            "n_air": rows_T @ profile["n_air"][:n_x],
             "fuel_pressure": zeros,
             "air_pressure": zeros.copy(),
         }
 
+
+    def temperature_profile_jacobian(self, state, boundary, degradation=None) -> dict:
+        r"""
+        Derivatives of :meth:`nest.cell.Cell.temperature_profile` (energy balance).
+
+        .. math:: T_{k+1} = T_k + \frac{j_k A_k \left(V_{tn}(T_k) - V\right)}{\sum_i \dot{n}_i c_{p,i}(T_k)}
+
+        Parameters
+        ----------
+        state : CellState
+            cell state
+        boundary : BoundaryData
+            voltage [V], inlet temperature [K] and inlet flows [mol/s]
+        degradation : numpy.ndarray, optional
+            degradation material variables (layout of Cell.degradation_by_layer)
+
+        Returns
+        -------
+        dict
+            derivatives of the face temperatures (n_x + 1): ``"state"`` (n_x + 1,
+            state length), ``"V"`` and ``"T"`` (n_x + 1,), ``"n_fuel"``, ``"n_air"``
+            (n_x + 1, n_species) and ``"degradation"`` (n_x + 1, len(degradation)), or
+            None without degradation; isothermal: 1 for the inlet temperature, else 0
+        """
+        n_x = self.elements
+        indices, n_state = self._indices(state)
+        n_f, n_a = np.size(boundary.n_fuel), np.size(boundary.n_air)
+        n_y = 0 if degradation is None else np.size(degradation)
+        # Variables: psi_f[-1] and psi_a[0] of each element, V, T_in, n_fuel, n_air, degradation
+        i_pf, i_pa, i_V, i_T = np.arange(n_x), n_x + np.arange(n_x), 2 * n_x, 2 * n_x + 1
+        i_nf = 2 * n_x + 2 + np.arange(n_f)
+        i_na = i_nf[-1] + 1 + np.arange(n_a) if n_a else np.array([], dtype=int)
+        i_y = 2 * n_x + 2 + n_f + n_a + np.arange(n_y)
+        n_w = 2 * n_x + 2 + n_f + n_a + n_y
+        faces = np.zeros((n_x + 1, n_w))
+        faces[:, i_T] = 1.0
+        if self.energy_balance:
+            faces = self._profile_recursion(state, boundary, degradation, n_w, i_pf, i_pa, i_V, i_T, i_nf, i_na, i_y)
+        d_state = np.zeros((n_x + 1, n_state))
+        d_state[:, indices["pf"][-1]] = faces[:, i_pf]
+        d_state[:, indices["pa"][0]] = faces[:, i_pa]
+        return {
+            "state": d_state,
+            "V": faces[:, i_V],
+            "T": faces[:, i_T],
+            "n_fuel": faces[:, i_nf],
+            "n_air": faces[:, i_na],
+            "degradation": None if degradation is None else faces[:, i_y],
+        }
+
+    def _profile_recursion(self, state, boundary, degradation, n_w, i_pf, i_pa, i_V, i_T, i_nf, i_na, i_y):
+        """
+        Forward recursion of the face temperatures and their gradients, as temperature_profile.
+
+        Returns
+        -------
+        numpy.ndarray
+            gradients of the face temperatures, shape (n_x + 1, n_w)
+        """
+        n_x = self.elements
+        fuel, air = self.electrode_fuel, self.electrode_air
+        voltage = float(boundary.V)
+        driving = -voltage - state.fuel_electrode_potentials[-1] + state.air_electrode_potentials[0]
+        element_area = self.area / n_x
+        fuel_flows = np.asarray(boundary.n_fuel, dtype=float)
+        air_flows = np.asarray(boundary.n_air, dtype=float)
+        g_fuel = np.zeros((fuel_flows.size, n_w))
+        g_fuel[np.arange(fuel_flows.size), i_nf] = 1.0
+        g_air = np.zeros((air_flows.size, n_w))
+        g_air[np.arange(air_flows.size), i_na] = 1.0
+        nu_f = np.asarray(fuel.kinetic.nu, dtype=float) / (fuel.kinetic.n_e * F) * element_area
+        nu_a = np.asarray(air.kinetic.nu, dtype=float) / (air.kinetic.n_e * F) * element_area
+        species_f = fuel.kinetic.gas.species
+        species_a = air.kinetic.gas.species
+        n_pol, n_ohm = self.count_pol_deg(), self.count_ohm_deg()
+        ohm_deg = self.degradation_by_layer(degradation)["electrolyte"]
+
+        temperature = float(boundary.T)
+        faces = np.zeros((n_x + 1, n_w))
+        faces[0, i_T] = 1.0
+        for k in range(n_x):
+            g_T = faces[k]
+            T = temperature
+            # Resistance of element k at T, and its derivatives
+            resistance, dR_dT, g_R = 0.0, 0.0, np.zeros(n_w)
+            slot = 0
+            for layer, m in zip(self.electrolyte, ohm_deg):
+                if m is None:
+                    resistance += float(np.asarray(layer.asr(T)))
+                    dR_dT += float(np.asarray(layer.asr.grad_T(T)))
+                else:
+                    resistance += float(np.asarray(layer.asr(T, ohm_deg=m[k])))
+                    dR_dT += float(np.asarray(layer.asr.grad_T(T, ohm_deg=m[k])))
+                    g_R[i_y[n_pol * n_x + k * n_ohm + slot]] += float(
+                        np.asarray(layer.asr.grad_ohm_deg(T, ohm_deg=m[k]))
+                    )
+                    slot += 1
+            g_R = g_R + dR_dT * g_T
+            current = driving[k] / resistance
+            g_current = np.zeros(n_w)
+            g_current[i_V] -= 1.0
+            g_current[i_pf[k]] -= 1.0
+            g_current[i_pa[k]] += 1.0
+            g_current = g_current / resistance - current / resistance * g_R
+
+            fuel_flows = fuel_flows + nu_f * current
+            air_flows = air_flows + nu_a * current
+            g_fuel = g_fuel + np.outer(nu_f, g_current)
+            g_air = g_air + np.outer(nu_a, g_current)
+            cp_f = np.array([float(np.asarray(s.cp(T))) for s in species_f])
+            cp_a = np.array([float(np.asarray(s.cp(T))) for s in species_a])
+            dcp_f = np.array([float(np.asarray(s.cp.grad_T(T))) for s in species_f])
+            dcp_a = np.array([float(np.asarray(s.cp.grad_T(T))) for s in species_a])
+            capacity = fuel_flows @ cp_f + air_flows @ cp_a
+            g_capacity = cp_f @ g_fuel + cp_a @ g_air + (fuel_flows @ dcp_f + air_flows @ dcp_a) * g_T
+
+            V_tn = float(np.asarray(self.V_thermoneutral(T)))
+            dV_tn = -float(
+                np.asarray(fuel.kinetic.V_thermoneutral_half.grad_T(T))
+                + np.asarray(air.kinetic.V_thermoneutral_half.grad_T(T))
+            )
+            scale = self._heat_scale * element_area
+            heat = scale * current * (V_tn - voltage)
+            g_heat = scale * ((V_tn - voltage) * g_current + current * dV_tn * g_T)
+            g_heat[i_V] -= scale * current
+            new = T + heat / capacity
+            low, high = cell._TEMPERATURE_LIMITS
+            if low < new < high:
+                faces[k + 1] = g_T + g_heat / capacity - heat / capacity**2 * g_capacity
+            temperature = float(np.clip(new, low, high))
+        return faces
 
 def _require_partials(model):
     """

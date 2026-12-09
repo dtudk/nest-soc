@@ -56,10 +56,14 @@ def _moved(point, name, index, step):
     return moved
 
 
+@pytest.mark.parametrize("energy_balance", [False, True])
 @pytest.mark.parametrize("mode", ["current", "voltage"])
-def test_reduced_jacobians_match_finite_differences(mode):
+def test_reduced_jacobians_match_finite_differences(mode, energy_balance):
     model = aged_cell()
+    model.energy_balance = energy_balance
     point = operating_point()
+    if energy_balance:
+        point.n_air = 20 * np.asarray(point.n_air)  # the air carries the heat away
     if mode == "voltage":
         point.V = 0.3
     solver = _solver()
@@ -84,9 +88,10 @@ def test_reduced_jacobians_match_finite_differences(mode):
         floor = 1e-7 * np.abs(f) / max(abs(y[k]), 1e-12)
         assert np.all(np.abs(J_y[:, k] - numerical) <= 1e-4 * np.abs(numerical) + floor), f"y[{k}]"
     names = grad_boundary.theta_slices(point)
-    for name, index in (("V" if mode == "voltage" else "j", 0), ("n_fuel", 1), ("T", 0), ("P", 0), ("air_pressure", 0)):
+    for name, index in (("V" if mode == "voltage" else "j", 0), ("n_fuel", 1), ("n_air", 0), ("T", 0), ("P", 0), ("air_pressure", 0)):
         value = np.ravel(getattr(point, name))[index]
-        h = (1e-3 if "pressure" in name else 1e-5) * abs(value)
+        # pressures and flows: larger steps, past the noise of the steady re-solves
+        h = (1e-3 if "pressure" in name or name.startswith("n_") else 1e-5) * abs(value)
         numerical = (rate(y, _moved(point, name, index, h)) - rate(y, _moved(point, name, index, -h))) / (2 * h)
         column = J_theta[:, names[name].start + index]
         floor = 1e-7 * np.abs(f) / abs(value)
@@ -98,10 +103,13 @@ def _final_power(model, point, mode, hours=HOURS, rtol=1e-8):
 
 
 @slow
-@pytest.mark.parametrize("mode", ["current", "voltage"])
-def test_power_gradient_matches_forward_runs(mode):
+@pytest.mark.parametrize(("mode", "energy_balance"), [("current", False), ("voltage", False), ("current", True)])
+def test_power_gradient_matches_forward_runs(mode, energy_balance):
     model = aged_cell()
+    model.energy_balance = energy_balance
     point = operating_point()
+    if energy_balance:
+        point.n_air = 20 * np.asarray(point.n_air)  # the air carries the heat away
     if mode == "voltage":
         point.V = 0.3
     gradient = _solver(rtol=1e-7).gradient(model, point, HOURS, mode=mode)
@@ -109,6 +117,8 @@ def test_power_gradient_matches_forward_runs(mode):
     parameters = [("j" if mode == "current" else "V", 0), ("T", 0)]
     if mode == "current":
         parameters += [("n_fuel", 0), ("P", 0)]
+    if energy_balance:
+        parameters += [("n_air", 1)]
     for name, index in parameters:
         value = np.ravel(getattr(point, name))[index]
         h = 1e-4 * abs(value)

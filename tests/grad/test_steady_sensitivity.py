@@ -9,7 +9,7 @@ import copy
 
 import numpy as np
 import pytest
-from test_cell_jacobian import boundary, degraded_cell, resolved_cell
+from test_cell_jacobian import boundary, boundary_for, degraded_cell, resolved_cell
 
 from nest.grad import boundary as grad_boundary
 from nest.grad.solvers import SteadyStateSolver
@@ -19,7 +19,13 @@ T = 1050.0
 CASES = {
     "resolved": lambda: resolved_cell(),
     "support": lambda: resolved_cell(support="coarse"),
+    "energy": lambda: _energy(resolved_cell(support="coarse")),
 }
+
+
+def _energy(model):
+    model.energy_balance = True
+    return model
 
 
 def _solver():
@@ -57,8 +63,10 @@ def _assert_close(analytic, numerical, label, rtol=1e-4):
 @pytest.mark.parametrize("case", list(CASES))
 def test_boundary_sensitivity_matches_resolves(case, mode):
     model = CASES[case]()
-    point = boundary(V=0.8, j=2000.0, T=T)
+    point = boundary_for(model, V=0.8, j=2000.0, T=T)
     result = _solve(model, point, mode)
+    if mode == "current":
+        point.V = result.voltage  # the voltage guess of the warm-started re-solves
     sensitivity = SteadyStateSolver().linearize(model, point, result, mode).boundary_sensitivity()
     names = grad_boundary.theta_slices(point)
     parameters = [("V" if mode == "voltage" else "j", 0), ("n_fuel", 0), ("n_air", 1), ("T", 0),
@@ -104,12 +112,14 @@ def test_degradation_sensitivity_matches_resolves(mode):
     assert not np.any(sensitivity.state[:, -1])  # integrated power
 
 
+@pytest.mark.parametrize("energy_balance", [False, True])
 @pytest.mark.parametrize("mode", ["voltage", "current"])
-def test_adjoint_matches_tangent(mode):
+def test_adjoint_matches_tangent(mode, energy_balance):
     model = degraded_cell(support="coarse")
+    model.energy_balance = energy_balance
     y = model.initial_degradation()
     y[2 * model.elements: 3 * model.elements] = 2e-6
-    point = boundary(V=0.8, j=2000.0, T=T)
+    point = boundary_for(model, V=0.8, j=2000.0, T=T)
     result = _solve(model, point, mode, y)
     linear = SteadyStateSolver().linearize(model, point, result, mode, y)
     rng = np.random.default_rng(0)

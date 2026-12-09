@@ -98,11 +98,11 @@ def supports_analytic_jacobian(cell) -> bool:
     Returns
     -------
     bool
-        True for an isothermal :class:`nest.grad.cell.Cell`
+        True for a :class:`nest.grad.cell.Cell`
     """
     from nest.grad.cell import Cell  # nest.grad.cell imports the layers; keep this module light
 
-    return isinstance(cell, Cell) and not cell.energy_balance
+    return isinstance(cell, Cell)
 
 
 class SteadyStateSolver(steadystate.SteadyStateSolver):
@@ -148,7 +148,7 @@ class SteadyStateSolver(steadystate.SteadyStateSolver):
         if not supports_analytic_jacobian(problem.cell):
             if not self._warned:
                 warnings.warn(
-                    "analytic Jacobian not available for this cell (needs an isothermal "
+                    "analytic Jacobian not available for this cell (needs a "
                     "nest.grad.cell.Cell); using finite differences",
                     stacklevel=3,
                 )
@@ -165,7 +165,7 @@ class SteadyStateSolver(steadystate.SteadyStateSolver):
         Parameters
         ----------
         cell : nest.grad.cell.Cell
-            isothermal cell model
+            cell model
         boundary : BoundaryData
             operating point of the solve (constant load)
         result : SteadyStateResult
@@ -183,7 +183,7 @@ class SteadyStateSolver(steadystate.SteadyStateSolver):
         if mode not in ("voltage", "current"):
             raise ValueError(f"mode must be 'voltage' or 'current', not {mode!r}")
         if not supports_analytic_jacobian(cell):
-            raise NotImplementedError("sensitivities need an isothermal nest.grad.cell.Cell")
+            raise NotImplementedError("sensitivities need a nest.grad.cell.Cell")
         grad_boundary.theta_slices(boundary)  # raises for a time-varying load
         state = result.cell_state
         point = copy.copy(boundary)
@@ -576,8 +576,8 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
         f = cell.degradation_rate(state, point, y, t)
         J_y = rate["state"] @ sens_y.state + np.outer(rate["voltage"], sens_y.voltage) + rate["y"]
         J_theta = rate["state"] @ sens_theta.state + np.outer(rate["voltage"], sens_theta.voltage)
-        for name in ("T", "P", "fuel_pressure", "air_pressure"):
-            J_theta[:, sens_theta.names[name]] += rate[name][:, None]
+        for name in ("T", "P", "fuel_pressure", "air_pressure", "n_fuel", "n_air"):
+            J_theta[:, sens_theta.names[name]] += rate[name].reshape(len(f), -1)
         return f, J_y, J_theta
 
     def _forward(self, cell, boundary, mode, time_final, options):
@@ -690,7 +690,7 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
         Parameters
         ----------
         cell : nest.grad.cell.Cell
-            isothermal cell model with nest.grad degradation models
+            cell model with nest.grad degradation models
         boundary : BoundaryData
             operating point (constant load)
         time_final : float
