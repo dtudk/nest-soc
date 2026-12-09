@@ -15,7 +15,7 @@ from nest import degradation as base_degradation
 from nest import layers as base_layers
 from nest import properties as base_properties
 from nest.boundary import BoundaryData
-from nest.grad import cell, degradation, layers, properties
+from nest.grad import _marching_cell as cell, degradation, layers, properties
 
 GRAD = SimpleNamespace(cell=cell, degradation=degradation, layers=layers, properties=properties)
 BASE = SimpleNamespace(

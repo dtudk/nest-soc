@@ -85,7 +85,7 @@ EXCLUDE = set()
 EXPECTED_WARNINGS = set()
 
 # Parked until nest.grad.cell is rewritten on dev's solvers.
-PARKED_MODULES = {"nest.grad.cell"}
+PARKED_MODULES = {"nest.grad._marching_cell"}
 PARKED_CASES = {"cases_cell"}
 
 # Merge the dicts of every cases_*.py next to this file (importable, see conftest.py).

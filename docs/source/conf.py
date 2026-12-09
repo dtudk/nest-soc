@@ -47,8 +47,8 @@ html_theme = "furo"
 # -- Auto-api setup ----------------------------------------------------------
 
 autoapi_dirs = ["../../nest"]
-# nest.grad.cell is parked until it is rewritten on nest.solvers
-autoapi_ignore = ["*/grad/cell.py"]
+# nest.grad._marching_cell (old channel-marching gradients) is kept for porting only
+autoapi_ignore = ["*/grad/_marching_cell.py"]
 autoapi_template_dir = "_templates/autoapi"  # index.rst lists subpackages next to nest
 autoapi_options = [
     "members",

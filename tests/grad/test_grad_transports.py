@@ -28,7 +28,7 @@ T = np.array([900.0, 950.0, 1000.0, 1050.0])  # one per element (last axis), as 
 
 
 def _central(f, x, h):
-    """Central difference of f along a perturbation ``h`` (same shape as x)."""
+    # Central difference of f along a perturbation h (same shape as x)
     return (f(x + h) - f(x - h)) / 2
 
 

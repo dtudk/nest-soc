@@ -19,12 +19,12 @@ import copy  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 import cases_cell as cases  # noqa: E402  # cell builders of the gradient-check cases (see conftest.py)
-import numpy as np
-import pytest
-from scipy.integrate import solve_ivp
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+from scipy.integrate import solve_ivp  # noqa: E402
 
-from nest.grad import cell, degradation, layers
-from nest.grad.boundary import THETA, flatten, split
+from nest.grad import _marching_cell as cell, degradation, layers  # noqa: E402
+from nest.grad.boundary import THETA, flatten, split  # noqa: E402
 
 # Adjoint solves and finite differences over re-solves of the degradation simulation.
 slow = pytest.mark.slow

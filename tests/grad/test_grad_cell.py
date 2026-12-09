@@ -17,12 +17,12 @@ pytest.skip(
 import copy  # noqa: E402
 
 import cases_cell as cases  # noqa: E402  # cell builders of the gradient-check cases (see conftest.py)
-import numpy as np
-import pytest
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
 
-from nest import layers as base_layers
-from nest.grad import cell, layers
-from nest.grad.boundary import flatten, theta_slices
+from nest import layers as base_layers  # noqa: E402
+from nest.grad import _marching_cell as cell, layers  # noqa: E402
+from nest.grad.boundary import flatten, theta_slices  # noqa: E402
 
 J = 3000.0
 OPERATION = dict(V=0.95, j=2000.0)  # moderate heating in the energy-balance cell

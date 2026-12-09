@@ -5,12 +5,12 @@ Cell layers with analytical gradients.
 import numpy as np
 
 from nest import layers
-from nest.constants import R
+from nest.constants import F, R
 from nest.grad._utils import as_output
 from nest.grad.degradation import DegradationGradients, NoDegradation
 from nest.grad.differentiable import differentiable
 from nest.grad.kinetics import ButlerVolmer, Kinetic
-from nest.grad.transports import NoTransportLoss, PorousTransport
+from nest.grad.transports import FluxGradients, NoTransportLoss, PorousTransport
 
 
 class Conductivity(layers.Conductivity):
@@ -650,3 +650,178 @@ class Layer(layers.Layer):
             voltage derivative per unit ohmic material variable
         """
         return self.V_ohm.grad_ohm_deg(j, T, ohm_deg)
+
+    def _reaction_terms(self, potential, concentrations, T, sign, pol_deg=None, pol_factor=None):
+        """
+        Reaction current at the gas nodes and its derivatives, as in :meth:`charge_balance`.
+
+        Parameters
+        ----------
+        potential : numpy.ndarray
+            potential nodes [V], shape ``(P, n_x)``
+        concentrations : numpy.ndarray
+            gas concentrations [mol/m^3], shape ``(S, Z, n_x)``
+        T : float or numpy.ndarray
+            temperature [K], scalar or one per element
+        sign : int
+            +1 fuel electrode, -1 air electrode
+        pol_deg, pol_factor : optional
+            polarization degradation, see :meth:`nest.layers.Layer.i_F_vol`
+
+        Returns
+        -------
+        dict
+            ``weights`` (Z, P); ``di_deta`` (Z, n_x) [A/(m^3 V)]; ``di_dc`` (S, Z, n_x)
+            [A m^3/(m^3 mol)], both for the volumetric current at the gas nodes
+        """
+        if not isinstance(self.kinetic, ButlerVolmer):
+            raise TypeError("the resolved model requires a ButlerVolmer kinetic model")
+        n_nodes, n_z = potential.shape[0], concentrations.shape[1]
+        weights = layers._vertex_weights(n_nodes, n_z)
+        pressures = R * T * concentrations
+        kinetic = self.kinetic
+        overpotential = np.tensordot(weights, potential, 1) - sign * kinetic.V_nernst_half(T, pressures)
+        if pol_factor is None:
+            pol_factor = self.pol_factor(pol_deg)
+        factor = 1.0 if pol_factor is None else np.asarray(pol_factor, dtype=float)
+        j0 = np.asarray(kinetic.j_0(T, pressures)) * factor
+        tpb_based = getattr(kinetic, "exchange_current_prefactor", None) is not None
+        scale = self.tpb_density if (tpb_based and self.tpb_density is not None) else 1 / self.delta
+        di_deta = scale * np.asarray(kinetic.j.grad_V(overpotential, T, j0))
+        di_dj0 = scale * np.asarray(kinetic.j.grad_j0(overpotential, T, j0))
+        dVn_dP = np.asarray(kinetic.V_nernst_half.grad_Ps(T, pressures))
+        dj0_dP = np.asarray(kinetic.j_0.grad_Ps(T, pressures)) * factor
+        di_dc = (di_deta * (-sign) * dVn_dP + di_dj0 * dj0_dP) * R * T
+        return {"weights": weights, "di_deta": di_deta, "di_dc": di_dc}
+
+    def charge_balance_jacobian(
+        self,
+        potential,
+        concentrations,
+        T,
+        sign,
+        *,
+        start_current=0.0,
+        end_current=0.0,
+        pol_deg=None,
+        pol_factor=None,
+    ):
+        r"""
+        Partial derivatives of :meth:`nest.layers.Layer.charge_balance`, element by element.
+
+        Same arguments as :meth:`nest.layers.Layer.charge_balance`; the currents enter
+        linearly, so their values do not matter. All blocks act within one element
+        along the channel (last axis).
+
+        .. math:: C_{vol} \frac{d\psi}{dt} = \frac{dj_{ion}}{dz} - i_F
+
+        Returns
+        -------
+        dict
+            ``"potential"`` (P, P, n_x) and ``"concentrations"`` (P, S, Z, n_x):
+            derivatives of the potential rate [1/s, V m^3/(mol s)];
+            ``"start_current"``, ``"end_current"`` (P, n_x) [V m^2/(A s)];
+            ``"source_potential"`` (S, Z, P, n_x) and ``"source_concentrations"``
+            (S, Z, S, n_x): derivatives of the species source, the latter at the same gas node
+        """
+        capacitance = 1.0 if self.capacitance_volumetric is None else self.capacitance_volumetric
+        n_nodes, n_x = potential.shape
+        n_species, n_z = concentrations.shape[:2]
+        terms = self._reaction_terms(potential, concentrations, T, sign, pol_deg, pol_factor)
+        weights, di_deta, di_dc = terms["weights"], terms["di_deta"], terms["di_dc"]
+
+        spacing = self.delta / max(n_nodes - 1, 1)
+        volume = np.full(n_nodes, spacing)
+        if n_nodes > 1:
+            volume[[0, -1]] = spacing / 2
+        denominator = (volume * capacitance)[:, None]  # (P, 1)
+
+        cell_width = self.delta / n_z
+        d_rate_d_potential = -np.einsum("zp,zq,zx->pqx", weights, weights, di_deta) * cell_width
+        if n_nodes > 1:
+            conductance = np.broadcast_to(self.conductivity.sigma(T), (n_x,)) / spacing
+            for k in range(1, n_nodes):  # ionic current on the face between nodes k-1 and k
+                d_rate_d_potential[k - 1, k] += conductance
+                d_rate_d_potential[k - 1, k - 1] -= conductance
+                d_rate_d_potential[k, k] -= conductance
+                d_rate_d_potential[k, k - 1] += conductance
+        d_rate_d_potential /= denominator[:, None]
+        d_rate_d_concentrations = (
+            -np.einsum("zp,szx->pszx", weights, di_dc) * cell_width / denominator[:, None, None]
+        )
+        d_start = np.zeros((n_nodes, n_x))
+        d_end = np.zeros((n_nodes, n_x))
+        d_start[0] = -1 / denominator[0]
+        d_end[-1] = 1 / denominator[-1]
+
+        mol_per_charge = np.asarray(self.kinetic.nu, dtype=float) / (self.kinetic.n_e * F)
+        return {
+            "potential": d_rate_d_potential,
+            "concentrations": d_rate_d_concentrations,
+            "start_current": d_start,
+            "end_current": d_end,
+            "source_potential": np.einsum("s,zx,zp->szpx", mol_per_charge, di_deta, weights),
+            "source_concentrations": np.einsum("s,tzx->sztx", mol_per_charge, di_dc),
+        }
+
+    def gas_balance_jacobian(
+        self,
+        concentrations,
+        T,
+        gas,
+        *,
+        channel_concentrations=None,
+        channel_at_start=True,
+    ):
+        r"""
+        Partial derivatives of :meth:`nest.layers.Layer.gas_balance`, element by element.
+
+        Same arguments as :meth:`nest.layers.Layer.gas_balance` (the source and the
+        boundary fluxes enter linearly: ``d(dc/dt)/d source = 1 / epsilon``). The
+        transport model needs flux gradients (:class:`nest.grad.transports.FluxGradients`).
+
+        .. math:: \epsilon \frac{dc}{dt} = -\frac{dN}{dz} + S
+
+        Returns
+        -------
+        dict
+            ``"concentrations"`` (S, Z, S, Z, n_x) and ``"channel"`` (S, Z, S, n_x):
+            derivatives of dc/dt [1/s]; ``"flux_concentrations"`` (S, Z+1, S, Z, n_x)
+            and ``"flux_channel"`` (S, Z+1, S, n_x): derivatives of the face fluxes
+            [m/s]; ``"source"``: 1 / epsilon
+        """
+        transport = self.porous_transport()
+        if not isinstance(transport, FluxGradients):
+            raise NotImplementedError(
+                f"{type(transport).__name__} has no flux gradients; use a nest.grad transport law"
+            )
+        c = np.asarray(concentrations, dtype=float)
+        n_species, n_z, n_x = c.shape
+        spacing = self.delta / n_z
+        d_flux = np.zeros((n_species, n_z + 1, n_species, n_z, n_x))
+        d_flux_channel = np.zeros((n_species, n_z + 1, n_species, n_x))
+        if n_z > 1:
+            blocks = transport.flux_partials(
+                T, gas, (c[:, :-1] + c[:, 1:]) / 2, (c[:, 1:] - c[:, :-1]) / spacing
+            )
+            Gc, Gg = blocks["concentrations"], blocks["concentration_gradient"]  # (S, S, Z-1, n_x)
+            for k in range(1, n_z):
+                d_flux[:, k, :, k - 1] = Gc[:, :, k - 1] / 2 - Gg[:, :, k - 1] / spacing
+                d_flux[:, k, :, k] = Gc[:, :, k - 1] / 2 + Gg[:, :, k - 1] / spacing
+        if channel_concentrations is not None:
+            face, node, direction = (0, 0, 1) if channel_at_start else (n_z, n_z - 1, -1)
+            cc = np.asarray(channel_concentrations, dtype=float)
+            blocks = transport.flux_partials(
+                T, gas, (c[:, node] + cc) / 2, direction * (c[:, node] - cc) / (spacing / 2)
+            )
+            Gc, Gg = blocks["concentrations"], blocks["concentration_gradient"]  # (S, S, n_x)
+            d_flux[:, face, :, node] += Gc / 2 + direction * Gg * 2 / spacing
+            d_flux_channel[:, face] = Gc / 2 - direction * Gg * 2 / spacing
+        scale = -1 / (spacing * transport.epsilon)
+        return {
+            "concentrations": scale * (d_flux[:, 1:] - d_flux[:, :-1]),
+            "channel": scale * (d_flux_channel[:, 1:] - d_flux_channel[:, :-1]),
+            "flux_concentrations": d_flux,
+            "flux_channel": d_flux_channel,
+            "source": 1 / transport.epsilon,
+        }
