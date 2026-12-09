@@ -92,15 +92,11 @@ def supports_analytic_jacobian(cell) -> bool:
     Returns
     -------
     bool
-        True for an isothermal :class:`nest.grad.cell.Cell` without a fuel support
+        True for an isothermal :class:`nest.grad.cell.Cell`
     """
     from nest.grad.cell import Cell  # nest.grad.cell imports the layers; keep this module light
 
-    return (
-        isinstance(cell, Cell)
-        and not cell.energy_balance
-        and not (cell.fuel_support is not None and cell.grid.n_zs)
-    )
+    return isinstance(cell, Cell) and not cell.energy_balance
 
 
 class SteadyStateSolver(steadystate.SteadyStateSolver):
@@ -147,7 +143,7 @@ class SteadyStateSolver(steadystate.SteadyStateSolver):
             if not self._warned:
                 warnings.warn(
                     "analytic Jacobian not available for this cell (needs an isothermal "
-                    "nest.grad.cell.Cell without fuel support); using finite differences",
+                    "nest.grad.cell.Cell); using finite differences",
                     stacklevel=3,
                 )
                 self._warned = True

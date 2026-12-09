@@ -5,9 +5,9 @@ Resolved cell model with the analytical Jacobian of its state equations.
 import numpy as np
 import scipy.sparse
 
-from nest import cell
+from nest import cell, layers
 from nest.constants import R
-from nest.grad.layers import Layer, _require
+from nest.grad.layers import Layer, _require, interface_flux_jacobian
 
 
 class _Assembler:
@@ -101,6 +101,28 @@ def _add_channel_mean(assembler, rows, channel, block):
     assembler.add(rows[..., 1:], columns[..., :-1], 0.5 * block[..., 1:])
 
 
+def _scatter(out, rows, values):
+    """
+    Add values at rows of a dense vector, or at (rows, element) of a dense matrix.
+
+    Parameters
+    ----------
+    out : numpy.ndarray
+        target, shape (size,) or (size, n_x); for the matrix the column is the
+        element (last axis of rows)
+    rows : numpy.ndarray
+        row indices, last axis along the channel
+    values : numpy.ndarray
+        values, broadcastable to rows
+    """
+    rows, values = np.broadcast_arrays(rows, values)
+    if out.ndim == 1:
+        np.add.at(out, rows, values)
+    else:
+        columns = np.broadcast_to(np.arange(rows.shape[-1]), rows.shape)
+        np.add.at(out, (rows, columns), values)
+
+
 class Cell(cell.Cell):
     """
     Resolved cell model with the analytical Jacobian of its state equations.
@@ -111,8 +133,8 @@ class Cell(cell.Cell):
 
     Notes
     -----
-    The Jacobian covers the isothermal model without a fuel support for now; the
-    support and the energy balance raise :class:`NotImplementedError`.
+    The Jacobians cover the isothermal model; the energy balance raises
+    :class:`NotImplementedError`.
     """
 
     def __init__(
@@ -141,6 +163,18 @@ class Cell(cell.Cell):
             delta_channel, fuel_channel, air_channel, fuel_support, energy_balance,
         )
 
+    @property
+    def has_support(self) -> bool:
+        """
+        Whether a fuel support with gas nodes takes part in the model.
+
+        Returns
+        -------
+        bool
+            True with a fuel support of at least one element
+        """
+        return self.fuel_support is not None and self.grid.n_zs > 0
+
     def _check_jacobian_support(self):
         """
         Raise for the model features the Jacobian does not cover yet.
@@ -148,14 +182,12 @@ class Cell(cell.Cell):
         Raises
         ------
         NotImplementedError
-            with the energy balance or a fuel support
+            with the energy balance
         ValueError
             without channels
         """
         if self.energy_balance:
             raise NotImplementedError("state Jacobian with energy_balance")
-        if self.fuel_support is not None and self.grid.n_zs:
-            raise NotImplementedError("state Jacobian with a fuel support")
         if self.fuel_channel is None or self.air_channel is None:
             raise ValueError("Transient model requires fuel_channel and air_channel")
 
@@ -167,14 +199,128 @@ class Cell(cell.Cell):
         Returns
         -------
         tuple
-            index arrays shaped like each field (unpack_states order), and the length
+            dict of index arrays shaped like each field (keys pf, pa, cpf, cpa, ccf,
+            cca, cps: unpack_states order), and the state length
         """
-        indices, start = [], 0
-        for field in state.unpack_states():
+        indices, start = {}, 0
+        for key, field in zip(("pf", "pa", "cpf", "cpa", "ccf", "cca", "cps"), state.unpack_states()):
             size = int(np.size(field))
-            indices.append(start + np.arange(size).reshape(np.shape(field)))
+            indices[key] = start + np.arange(size).reshape(np.shape(field))
             start += size
-        return tuple(indices), start
+        return indices, start
+
+    @staticmethod
+    def _inlet_concentrations(inlet_flows, pressure, T):
+        """
+        Inlet channel concentrations and their derivatives.
+
+        .. math:: c_{in} = \\frac{\\dot{n}}{\\sum \\dot{n}} \\frac{P}{R T}
+
+        Returns
+        -------
+        dict
+            ``"value"`` (S,) [mol/m^3]; ``"flows"`` (S, S) [mol/(m^3 mol/s)];
+            ``"pressure"`` (S,) [mol/(m^3 Pa)]; ``"temperature"`` (S,) [mol/(m^3 K)]
+        """
+        flows = np.asarray(inlet_flows, dtype=float)
+        total_flow = flows.sum()
+        total = pressure / (R * T)
+        value = flows / total_flow * total
+        d_flows = (np.eye(flows.size) - (flows / total_flow)[:, None]) / total_flow * total
+        return {"value": value, "flows": d_flows, "pressure": value / pressure, "temperature": -value / T}
+
+    def _linearize(self, state, boundary, degradation=None, terms=None) -> dict:
+        """
+        Layer and channel partial derivatives at a state, as in _voltage_state_derivative.
+
+        Returns
+        -------
+        dict
+            the blocks used by the Jacobian methods
+        """
+        self._check_jacobian_support()
+        T = float(boundary.T)
+        if terms is None or terms.T != T:
+            terms = self.frozen_terms(T, degradation)
+        fuel, air, support = self.electrode_fuel, self.electrode_air, self.fuel_support
+        gas_f, gas_a = fuel.kinetic.gas, air.kinetic.gas
+        psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, c_ps = state.unpack_states()
+        indices, size = self._indices(state)
+        n_x = self.elements
+
+        resistance = np.broadcast_to(np.asarray(terms.resistance, dtype=float), (n_x,))
+        conductance = 1 / resistance
+        current = (-boundary.V - psi_f[-1] + psi_a[0]) * conductance
+        seen_f = self.channel_electrode_concentrations(c_cf, boundary.n_fuel, boundary.fuel_pressure, T)
+        seen_a = self.channel_electrode_concentrations(c_ca, boundary.n_air, boundary.air_pressure, T)
+
+        charge_f = fuel.charge_balance_jacobian(
+            psi_f, c_pf, T, 1, end_current=current, pol_factor=terms.pol_factor_fuel
+        )
+        charge_a = air.charge_balance_jacobian(
+            psi_a, c_pa, T, -1, start_current=current, pol_factor=terms.pol_factor_air
+        )
+        _, source_f = fuel.charge_balance(
+            psi_f, c_pf, T, 1, end_current=current, pol_factor=terms.pol_factor_fuel
+        )
+        _, source_a = air.charge_balance(
+            psi_a, c_pa, T, -1, start_current=current, pol_factor=terms.pol_factor_air
+        )
+
+        lin = {
+            "T": T, "terms": terms, "indices": indices, "size": size, "boundary": boundary,
+            "resistance": resistance, "conductance": conductance, "current": current,
+            "charge_f": charge_f, "charge_a": charge_a,
+        }
+        if self.has_support:
+            lin["gas_s"] = support.gas_balance_jacobian(c_ps, T, gas_f, channel_concentrations=seen_f)
+            lin["gas_f"] = fuel.gas_balance_jacobian(c_pf, T, gas_f)
+            lin["interface"] = interface_flux_jacobian(support, fuel, c_ps, c_pf, T, gas_f)
+            interface = layers.interface_flux(support, fuel, c_ps, c_pf, T, gas_f)
+            _, flux_s = support.gas_balance(
+                c_ps, T, gas_f, channel_concentrations=seen_f, end_flux=interface
+            )
+            fuel_channel_flux = flux_s[:, 0]
+            lin["facing_f"] = (indices["cps"], lin["gas_s"])
+        else:
+            lin["gas_f"] = fuel.gas_balance_jacobian(c_pf, T, gas_f, channel_concentrations=seen_f)
+            _, flux_f = fuel.gas_balance(c_pf, T, gas_f, source_f, channel_concentrations=seen_f)
+            fuel_channel_flux = flux_f[:, 0]
+            lin["facing_f"] = (indices["cpf"], lin["gas_f"])
+        lin["gas_a"] = air.gas_balance_jacobian(
+            c_pa, T, gas_a, channel_concentrations=seen_a, channel_at_start=False
+        )
+        _, flux_a = air.gas_balance(
+            c_pa, T, gas_a, -source_a, channel_concentrations=seen_a, channel_at_start=False
+        )
+        lin["facing_a"] = (indices["cpa"], lin["gas_a"])
+        lin["channel_f"] = self.channel_gas_balance_jacobian(
+            self.fuel_channel, c_cf, fuel_channel_flux, boundary.n_fuel, boundary.fuel_pressure, T
+        )
+        lin["channel_a"] = self.channel_gas_balance_jacobian(
+            self.air_channel, c_ca, -flux_a[:, -1], boundary.n_air, boundary.air_pressure, T
+        )
+        lin["inlet_f"] = self._inlet_concentrations(boundary.n_fuel, boundary.fuel_pressure, T)
+        lin["inlet_a"] = self._inlet_concentrations(boundary.n_air, boundary.air_pressure, T)
+        return lin
+
+    @staticmethod
+    def _channel_sides(lin):
+        """
+        Per channel: indices, channel blocks, facing layer and its face, and the sign of
+        the exchange flux.
+
+        Returns
+        -------
+        tuple
+            ``(i_channel, channel, (i_layer, gas_layer), face, sign, inlet)`` for the
+            fuel and the air channel
+        """
+        i = lin["indices"]
+        return (
+            (i["ccf"], lin["channel_f"], lin["facing_f"], 0, 1.0, lin["inlet_f"]),
+            (i["cca"], lin["channel_a"], lin["facing_a"], -1, -1.0, lin["inlet_a"]),
+        )
 
     def local_current_jacobian(self, state, boundary, degradation=None, terms=None):
         r"""
@@ -205,9 +351,9 @@ class Cell(cell.Cell):
             terms = self.frozen_terms(T, degradation)
         n_x = self.elements
         conductance = 1 / np.broadcast_to(terms.resistance, (n_x,))
-        (psi_f, psi_a, *_), size = self._indices(state)
+        indices, size = self._indices(state)
         rows = np.concatenate((np.arange(n_x), np.arange(n_x)))
-        columns = np.concatenate((psi_f[-1], psi_a[0]))
+        columns = np.concatenate((indices["pf"][-1], indices["pa"][0]))
         values = np.concatenate((-conductance, conductance))
         return scipy.sparse.csr_matrix((values, (rows, columns)), shape=(n_x, size)), -conductance
 
@@ -237,9 +383,10 @@ class Cell(cell.Cell):
         Returns
         -------
         dict
-            ``"concentrations"`` and ``"electrode_flux"``: derivatives of dc/dt, shape
-            (S, n_x, S, n_x), [1/s] and [1/m]; the flux part is lower triangular
-            along the channel (upstream exchange changes the velocity)
+            derivatives of dc/dt: ``"concentrations"`` and ``"electrode_flux"`` (S, n_x,
+            S, n_x) [1/s, 1/m], the flux part lower triangular along the channel
+            (upstream exchange changes the velocity); ``"inlet_flows"`` (S, n_x, S);
+            ``"pressure"`` and ``"temperature"`` (S, n_x)
         """
         c = np.asarray(concentrations, dtype=float)
         n_species, n_x = c.shape
@@ -270,7 +417,23 @@ class Cell(cell.Cell):
         d_flux = np.broadcast_to(d_rate[:, :, None, :], (n_species, n_x, n_species, n_x)).copy()
         for s in range(n_species):
             d_flux[s, x, s, x] -= width_active / channel_area
-        return {"concentrations": d_c, "electrode_flux": d_flux}
+
+        # The inlet face carries inlet_flows / A whatever P and T; the other faces move
+        # with velocity ~ (sum of flows) T / P
+        molar_flux = velocity[1:] * c  # faces 1..n_x
+        upstream_flux = np.concatenate((np.zeros((n_species, 1)), molar_flux[:, :-1]), axis=1)
+        d_scale = -(molar_flux - upstream_flux) / spacing  # d(dc/dt) per unit relative velocity
+        c_upstream = np.concatenate((np.zeros((n_species, 1)), c[:, :-1]), axis=1)
+        d_inlet = np.zeros((n_species, n_x, n_species))
+        d_inlet += (-(c - c_upstream) / (total * channel_area * spacing))[:, :, None]
+        d_inlet[:, 0, :] += np.eye(n_species) / (channel_area * spacing)
+        return {
+            "concentrations": d_c,
+            "electrode_flux": d_flux,
+            "inlet_flows": d_inlet,
+            "pressure": -d_scale / pressure,
+            "temperature": d_scale / float(T),
+        }
 
     def state_derivative_jacobian(self, state, boundary, degradation=None, terms=None):
         r"""
@@ -295,69 +458,28 @@ class Cell(cell.Cell):
             ``df/dy`` as a sparse matrix (state length squared), in the
             :meth:`nest.cell.CellState.to_vector` layout, and ``df/dV`` (state length,)
         """
-        self._check_jacobian_support()
-        T = float(boundary.T)
-        if terms is None or terms.T != T:
-            terms = self.frozen_terms(T, degradation)
-        fuel, air = self.electrode_fuel, self.electrode_air
-        gas_f, gas_a = fuel.kinetic.gas, air.kinetic.gas
-        psi_f, psi_a, c_pf, c_pa, c_cf, c_ca, _ = state.unpack_states()
-        (i_pf, i_pa, i_cpf, i_cpa, i_ccf, i_cca, _), size = self._indices(state)
-        n_x = self.elements
-
-        conductance = 1 / np.broadcast_to(terms.resistance, (n_x,))
-        current = (-boundary.V - psi_f[-1] + psi_a[0]) * conductance
-        seen_f = self.channel_electrode_concentrations(c_cf, boundary.n_fuel, boundary.fuel_pressure, T)
-        seen_a = self.channel_electrode_concentrations(c_ca, boundary.n_air, boundary.air_pressure, T)
-
-        charge_f = fuel.charge_balance_jacobian(
-            psi_f, c_pf, T, 1, end_current=current, pol_factor=terms.pol_factor_fuel
-        )
-        charge_a = air.charge_balance_jacobian(
-            psi_a, c_pa, T, -1, start_current=current, pol_factor=terms.pol_factor_air
-        )
-        gas_jac_f = fuel.gas_balance_jacobian(c_pf, T, gas_f, channel_concentrations=seen_f)
-        gas_jac_a = air.gas_balance_jacobian(
-            c_pa, T, gas_a, channel_concentrations=seen_a, channel_at_start=False
-        )
-
-        # Electrode fluxes into the channels, as in _voltage_state_derivative
-        _, source_f = fuel.charge_balance(
-            psi_f, c_pf, T, 1, end_current=current, pol_factor=terms.pol_factor_fuel
-        )
-        _, source_a = air.charge_balance(
-            psi_a, c_pa, T, -1, start_current=current, pol_factor=terms.pol_factor_air
-        )
-        _, flux_f = fuel.gas_balance(c_pf, T, gas_f, source_f, channel_concentrations=seen_f)
-        _, flux_a = air.gas_balance(
-            c_pa, T, gas_a, -source_a, channel_concentrations=seen_a, channel_at_start=False
-        )
-        channel_f = self.channel_gas_balance_jacobian(
-            self.fuel_channel, c_cf, flux_f[:, 0], boundary.n_fuel, boundary.fuel_pressure, T
-        )
-        channel_a = self.channel_gas_balance_jacobian(
-            self.air_channel, c_ca, -flux_a[:, -1], boundary.n_air, boundary.air_pressure, T
-        )
-
-        jacobian = _Assembler(size)
-        d_voltage = np.zeros(size)
+        lin = self._linearize(state, boundary, degradation, terms)
+        i = lin["indices"]
+        conductance = lin["conductance"]
+        jacobian = _Assembler(lin["size"])
+        d_voltage = np.zeros(lin["size"])
 
         # Charge balances; the electrolyte current couples the two electrodes and V
         for i_psi, i_c, charge, current_key in (
-            (i_pf, i_cpf, charge_f, "end_current"),
-            (i_pa, i_cpa, charge_a, "start_current"),
+            (i["pf"], i["cpf"], lin["charge_f"], "end_current"),
+            (i["pa"], i["cpa"], lin["charge_a"], "start_current"),
         ):
             jacobian.add(*_local(i_psi, i_psi, charge["potential"]))
             jacobian.add(*_local(i_psi, i_c, charge["concentrations"]))
             d_current = charge[current_key]  # (P, n_x)
-            jacobian.add(*_local(i_psi, i_pf[-1], -d_current * conductance))
-            jacobian.add(*_local(i_psi, i_pa[0], d_current * conductance))
+            jacobian.add(*_local(i_psi, i["pf"][-1], -d_current * conductance))
+            jacobian.add(*_local(i_psi, i["pa"][0], d_current * conductance))
             d_voltage[i_psi] -= d_current * conductance
 
-        # Electrode gas: fluxes, Faradaic source (reversed on the air side), channel gas
-        for i_c, i_psi, i_channel, charge, gas_jac, sign in (
-            (i_cpf, i_pf, i_ccf, charge_f, gas_jac_f, 1.0),
-            (i_cpa, i_pa, i_cca, charge_a, gas_jac_a, -1.0),
+        # Electrode gas: fluxes and Faradaic source (reversed on the air side)
+        for i_c, i_psi, charge, gas_jac, sign in (
+            (i["cpf"], i["pf"], lin["charge_f"], lin["gas_f"], 1.0),
+            (i["cpa"], i["pa"], lin["charge_a"], lin["gas_a"], -1.0),
         ):
             jacobian.add(*_local(i_c, i_c, gas_jac["concentrations"]))
             source = sign * gas_jac["source"]
@@ -366,25 +488,33 @@ class Cell(cell.Cell):
             jacobian.add(
                 i_c[:, :, None, :], np.moveaxis(i_c, 0, 1)[None], source * charge["source_concentrations"]
             )
-            _add_channel_mean(jacobian, i_c, i_channel, gas_jac["channel"])
 
-        # Channels: upwind convection, and the exchange with the electrode next to them
-        for i_channel, i_c, channel, gas_jac, face, sign in (
-            (i_ccf, i_cpf, channel_f, gas_jac_f, 0, 1.0),
-            (i_cca, i_cpa, channel_a, gas_jac_a, -1, -1.0),
-        ):
+        # Support gas, and the flux across the support/electrode interface
+        if self.has_support:
+            gas_s, interface = lin["gas_s"], lin["interface"]
+            jacobian.add(*_local(i["cps"], i["cps"], gas_s["concentrations"]))
+            for rows, scale in (
+                (i["cpf"][:, 0], lin["gas_f"]["boundary_flux"]),
+                (i["cps"][:, -1], -gas_s["boundary_flux"]),
+            ):
+                jacobian.add(*_local(rows, i["cps"][:, -1], scale * interface["first"]))
+                jacobian.add(*_local(rows, i["cpf"][:, 0], scale * interface["second"]))
+
+        # Channels: the gas the facing layer sees, upwind convection, and the exchange
+        for i_channel, channel, (i_layer, gas_layer), face, sign, _ in self._channel_sides(lin):
+            _add_channel_mean(jacobian, i_layer, i_channel, gas_layer["channel"])
             rows = i_channel[:, :, None, None]
             jacobian.add(rows, i_channel[None, None], channel["concentrations"])
             d_exchange = sign * channel["electrode_flux"]  # d(dc/dt) / d(face flux), (S, n_x, S, n_x)
-            d_face_c = gas_jac["flux_concentrations"][:, face]  # (S, S, Z, n_x)
             jacobian.add(
                 rows[..., None],
-                i_c[None, None],
-                np.einsum("sxty,tuzy->sxuzy", d_exchange, d_face_c),
+                i_layer[None, None],
+                np.einsum("sxty,tuzy->sxuzy", d_exchange, gas_layer["flux_concentrations"][:, face]),
             )
-            d_face_channel = gas_jac["flux_channel"][:, face]  # (S, S, n_x)
             self._add_channel_exchange(
-                jacobian, i_channel, np.einsum("sxty,tuy->sxuy", d_exchange, d_face_channel)
+                jacobian,
+                i_channel,
+                np.einsum("sxty,tuy->sxuy", d_exchange, gas_layer["flux_channel"][:, face]),
             )
 
         return jacobian.matrix(), d_voltage
@@ -407,3 +537,218 @@ class Cell(cell.Cell):
         columns = i_channel[None, None]
         assembler.add(rows, columns, 0.5 * block)
         assembler.add(rows, columns[..., :-1], 0.5 * block[..., 1:])
+
+    def _parameter_columns(self, lin) -> dict:
+        """
+        Derivatives of the state equations w.r.t. the intermediate parameters.
+
+        Returns
+        -------
+        dict
+            ``"resistance"``, ``"pol_factor_fuel"``, ``"pol_factor_air"`` (size, n_x):
+            per element; ``"temperature"`` (size,): at fixed resistance and inlet
+            concentrations; ``"inlet_fuel"``, ``"inlet_air"`` (size, S): w.r.t. the
+            inlet concentrations seen by the facing layer; ``"flows_fuel"``,
+            ``"flows_air"`` (size, S) and ``"pressure_fuel"``, ``"pressure_air"``
+            (size,): through the channel convection only
+        """
+        i, size, n_x = lin["indices"], lin["size"], self.elements
+        charge_f, charge_a = lin["charge_f"], lin["charge_a"]
+        gas_f, gas_a = lin["gas_f"], lin["gas_a"]
+        columns = {}
+
+        # Electrolyte resistance of each element: the current falls as -j / R
+        d_current = -lin["current"] / lin["resistance"]
+        resistance = np.zeros((size, n_x))
+        _scatter(resistance, i["pf"], charge_f["end_current"] * d_current)
+        _scatter(resistance, i["pa"], charge_a["start_current"] * d_current)
+        columns["resistance"] = resistance
+
+        # Exchange-current factors of each element
+        for key, i_psi, i_c, charge, gas_jac, sign in (
+            ("pol_factor_fuel", i["pf"], i["cpf"], charge_f, gas_f, 1.0),
+            ("pol_factor_air", i["pa"], i["cpa"], charge_a, gas_a, -1.0),
+        ):
+            column = np.zeros((size, n_x))
+            _scatter(column, i_psi, charge["pol_factor"])
+            _scatter(column, i_c, sign * gas_jac["source"] * charge["source_pol_factor"])
+            columns[key] = column
+
+        # Temperature, at fixed resistance and inlet concentrations
+        temperature = np.zeros(size)
+        _scatter(temperature, i["pf"], charge_f["temperature"])
+        _scatter(temperature, i["pa"], charge_a["temperature"])
+        _scatter(temperature, i["cpf"], gas_f["temperature"] + gas_f["source"] * charge_f["source_temperature"])
+        _scatter(temperature, i["cpa"], gas_a["temperature"] - gas_a["source"] * charge_a["source_temperature"])
+        if self.has_support:
+            gas_s, interface = lin["gas_s"], lin["interface"]
+            _scatter(temperature, i["cps"], gas_s["temperature"])
+            _scatter(temperature, i["cpf"][:, 0], gas_f["boundary_flux"] * interface["temperature"])
+            _scatter(temperature, i["cps"][:, -1], -gas_s["boundary_flux"] * interface["temperature"])
+
+        for name, (i_channel, channel, (i_layer, gas_layer), face, sign, _) in zip(
+            ("fuel", "air"), self._channel_sides(lin)
+        ):
+            d_exchange = sign * channel["electrode_flux"]
+            _scatter(
+                temperature,
+                i_channel,
+                channel["temperature"]
+                + np.einsum("sxty,ty->sx", d_exchange, gas_layer["flux_temperature"][:, face]),
+            )
+            # Inlet concentrations: half of the gas the first element sees
+            n_species = i_channel.shape[0]
+            inlet = np.zeros((size, n_species))
+            inlet[i_layer[:, :, 0]] += 0.5 * gas_layer["channel"][:, :, :, 0]
+            exchange = np.einsum("sxty,tuy->sxuy", d_exchange, gas_layer["flux_channel"][:, face])
+            inlet[i_channel] += 0.5 * exchange[:, :, :, 0]
+            columns[f"inlet_{name}"] = inlet
+            flows = np.zeros((size, n_species))
+            flows[i_channel] += channel["inlet_flows"]
+            columns[f"flows_{name}"] = flows
+            pressure = np.zeros(size)
+            pressure[i_channel] += channel["pressure"]
+            columns[f"pressure_{name}"] = pressure
+        columns["temperature"] = temperature
+        return columns
+
+    def _resistance_partials(self, T, degradation):
+        """
+        Derivatives of the electrolyte resistance of each element.
+
+        Returns
+        -------
+        tuple
+            ``dR/dT`` (n_x,) [ohm m^2/K] and, per electrolyte layer, ``dR/d ohm_deg``
+            (n_x,) or None where the layer has no active ohmic degradation
+        """
+        n_x = self.elements
+        ohm_deg = self.degradation_by_layer(degradation)["electrolyte"]
+        d_T = np.zeros(n_x)
+        d_ohm = []
+        for layer, m in zip(self.electrolyte, ohm_deg):
+            if m is None:
+                d_T = d_T + np.asarray(layer.asr.grad_T(T))
+                d_ohm.append(None)
+            else:
+                d_T = d_T + np.asarray(layer.asr.grad_T(T, ohm_deg=m))
+                d_ohm.append(np.broadcast_to(np.asarray(layer.asr.grad_ohm_deg(T, ohm_deg=m)), (n_x,)))
+        return d_T, d_ohm
+
+    def boundary_jacobian(self, state, boundary, degradation=None, terms=None) -> dict:
+        r"""
+        Derivatives of the state equations and local currents w.r.t. the boundary data.
+
+        .. math:: \frac{\partial f}{\partial \theta}, \quad \frac{\partial j}{\partial \theta}
+
+        Parameters
+        ----------
+        state : CellState
+            cell state
+        boundary : BoundaryData
+            constant load (time None)
+        degradation : numpy.ndarray, optional
+            degradation material variables (layout of Cell.degradation_by_layer)
+        terms : FrozenTerms, optional
+            :meth:`nest.cell.Cell.frozen_terms` at the temperature and degradation
+
+        Returns
+        -------
+        dict
+            for each name of :data:`nest.grad.boundary.THETA`: a tuple of ``df/dθ``
+            (state length, size of θ) and ``dj/dθ`` (n_x, size of θ); j and P do not
+            enter f (the current-mode residual holds j)
+        """
+        lin = self._linearize(state, boundary, degradation, terms)
+        columns = self._parameter_columns(lin)
+        size, n_x, T = lin["size"], self.elements, lin["T"]
+        d_current_d_R = -lin["current"] / lin["resistance"]
+
+        i = lin["indices"]
+        d_voltage = np.zeros(size)
+        _scatter(d_voltage, i["pf"], -lin["charge_f"]["end_current"] * lin["conductance"])
+        _scatter(d_voltage, i["pa"], -lin["charge_a"]["start_current"] * lin["conductance"])
+        dR_dT, _ = self._resistance_partials(T, degradation)
+        inlet_f, inlet_a = lin["inlet_f"], lin["inlet_a"]
+        d_T = (
+            columns["temperature"]
+            + columns["resistance"] @ dR_dT
+            + columns["inlet_fuel"] @ inlet_f["temperature"]
+            + columns["inlet_air"] @ inlet_a["temperature"]
+        )
+        n_fuel, n_air = np.size(boundary.n_fuel), np.size(boundary.n_air)
+        return {
+            "V": (d_voltage[:, None], -lin["conductance"][:, None]),
+            "j": (np.zeros((size, 1)), np.zeros((n_x, 1))),
+            "n_fuel": (
+                columns["inlet_fuel"] @ inlet_f["flows"] + columns["flows_fuel"],
+                np.zeros((n_x, n_fuel)),
+            ),
+            "n_air": (
+                columns["inlet_air"] @ inlet_a["flows"] + columns["flows_air"],
+                np.zeros((n_x, n_air)),
+            ),
+            "T": (d_T[:, None], (d_current_d_R * dR_dT)[:, None]),
+            "P": (np.zeros((size, 1)), np.zeros((n_x, 1))),
+            "fuel_pressure": (
+                (columns["inlet_fuel"] @ inlet_f["pressure"] + columns["pressure_fuel"])[:, None],
+                np.zeros((n_x, 1)),
+            ),
+            "air_pressure": (
+                (columns["inlet_air"] @ inlet_a["pressure"] + columns["pressure_air"])[:, None],
+                np.zeros((n_x, 1)),
+            ),
+        }
+
+    def degradation_jacobian(self, state, boundary, degradation, terms=None):
+        r"""
+        Derivatives of the state equations and local currents w.r.t. the degradation variables.
+
+        .. math:: \frac{\partial f}{\partial m}, \quad \frac{\partial j}{\partial m}
+
+        Parameters
+        ----------
+        state : CellState
+            cell state
+        boundary : BoundaryData
+            voltage [V], temperature [K], channel pressures [Pa] and inlet flows [mol/s]
+        degradation : numpy.ndarray
+            degradation material variables (layout of Cell.degradation_by_layer,
+            with or without the trailing integrated power)
+        terms : FrozenTerms, optional
+            :meth:`nest.cell.Cell.frozen_terms` at the temperature and degradation
+
+        Returns
+        -------
+        tuple
+            ``df/dm`` (state length, len(degradation)) and ``dj/dm`` (n_x, len(degradation))
+        """
+        lin = self._linearize(state, boundary, degradation, terms)
+        columns = self._parameter_columns(lin)
+        n_x, T = self.elements, lin["T"]
+        n_pol, n_ohm = self.count_pol_deg(), self.count_ohm_deg()
+        y = np.asarray(degradation, dtype=float)
+        d_f = np.zeros((lin["size"], y.size))
+        d_j = np.zeros((n_x, y.size))
+        x = np.arange(n_x)
+        by_layer = self.degradation_by_layer(y)
+
+        k = 0
+        for key, electrode in (("fuel", self.electrode_fuel), ("air", self.electrode_air)):
+            if not electrode.degradation.pol_active:
+                continue
+            slope = np.array([float(np.asarray(electrode.degradation.pol_deg.grad_m(m))) for m in by_layer[key]])
+            d_f[:, x * n_pol + k] = columns[f"pol_factor_{key}"] * slope
+            k += 1
+
+        _, d_ohm = self._resistance_partials(T, y)
+        d_current_d_R = -lin["current"] / lin["resistance"]
+        k = 0
+        for slope in d_ohm:
+            if slope is None:
+                continue
+            column = n_pol * n_x + x * n_ohm + k
+            d_f[:, column] = columns["resistance"] * slope
+            d_j[x, column] = d_current_d_R * slope
+            k += 1
+        return d_f, d_j

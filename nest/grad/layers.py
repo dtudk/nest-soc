@@ -671,8 +671,10 @@ class Layer(layers.Layer):
         Returns
         -------
         dict
-            ``weights`` (Z, P); ``di_deta`` (Z, n_x) [A/(m^3 V)]; ``di_dc`` (S, Z, n_x)
-            [A m^3/(m^3 mol)], both for the volumetric current at the gas nodes
+            ``weights`` (Z, P); for the volumetric current at the gas nodes:
+            ``di_deta`` (Z, n_x) [A/(m^3 V)], ``di_dc`` (S, Z, n_x) [A/mol],
+            ``di_dT`` (Z, n_x) [A/(m^3 K)] and ``di_dpf`` (Z, n_x) [A/m^3], the last
+            per unit exchange-current factor (pol_factor)
         """
         if not isinstance(self.kinetic, ButlerVolmer):
             raise TypeError("the resolved model requires a ButlerVolmer kinetic model")
@@ -684,7 +686,8 @@ class Layer(layers.Layer):
         if pol_factor is None:
             pol_factor = self.pol_factor(pol_deg)
         factor = 1.0 if pol_factor is None else np.asarray(pol_factor, dtype=float)
-        j0 = np.asarray(kinetic.j_0(T, pressures)) * factor
+        j0_bol = np.asarray(kinetic.j_0(T, pressures))
+        j0 = j0_bol * factor
         tpb_based = getattr(kinetic, "exchange_current_prefactor", None) is not None
         scale = self.tpb_density if (tpb_based and self.tpb_density is not None) else 1 / self.delta
         di_deta = scale * np.asarray(kinetic.j.grad_V(overpotential, T, j0))
@@ -692,7 +695,20 @@ class Layer(layers.Layer):
         dVn_dP = np.asarray(kinetic.V_nernst_half.grad_Ps(T, pressures))
         dj0_dP = np.asarray(kinetic.j_0.grad_Ps(T, pressures)) * factor
         di_dc = (di_deta * (-sign) * dVn_dP + di_dj0 * dj0_dP) * R * T
-        return {"weights": weights, "di_deta": di_deta, "di_dc": di_dc}
+        # T at fixed concentrations: explicit T, plus the pressures p = R T c
+        di_dT = (
+            di_deta * (-sign) * np.asarray(kinetic.V_nernst_half.grad_T(T, pressures))
+            + scale * np.asarray(kinetic.j.grad_T(overpotential, T, j0))
+            + di_dj0 * np.asarray(kinetic.j_0.grad_T(T, pressures)) * factor
+            + np.sum(di_dc * concentrations, axis=0) / T
+        )
+        return {
+            "weights": weights,
+            "di_deta": di_deta,
+            "di_dc": di_dc,
+            "di_dT": di_dT,
+            "di_dpf": di_dj0 * j0_bol,
+        }
 
     def charge_balance_jacobian(
         self,
@@ -722,13 +738,17 @@ class Layer(layers.Layer):
             derivatives of the potential rate [1/s, V m^3/(mol s)];
             ``"start_current"``, ``"end_current"`` (P, n_x) [V m^2/(A s)];
             ``"source_potential"`` (S, Z, P, n_x) and ``"source_concentrations"``
-            (S, Z, S, n_x): derivatives of the species source, the latter at the same gas node
+            (S, Z, S, n_x): derivatives of the species source, the latter at the same gas node;
+            ``"temperature"``, ``"pol_factor"`` (P, n_x) and ``"source_temperature"``,
+            ``"source_pol_factor"`` (S, Z, n_x): derivatives w.r.t. a scalar temperature
+            and the exchange-current factor of each element, at fixed currents
         """
         capacitance = 1.0 if self.capacitance_volumetric is None else self.capacitance_volumetric
         n_nodes, n_x = potential.shape
         n_species, n_z = concentrations.shape[:2]
         terms = self._reaction_terms(potential, concentrations, T, sign, pol_deg, pol_factor)
         weights, di_deta, di_dc = terms["weights"], terms["di_deta"], terms["di_dc"]
+        di_dT, di_dpf = terms["di_dT"], terms["di_dpf"]
 
         spacing = self.delta / max(n_nodes - 1, 1)
         volume = np.full(n_nodes, spacing)
@@ -738,14 +758,22 @@ class Layer(layers.Layer):
 
         cell_width = self.delta / n_z
         d_rate_d_potential = -np.einsum("zp,zq,zx->pqx", weights, weights, di_deta) * cell_width
+        d_rate_d_T = -np.einsum("zp,zx->px", weights, di_dT) * cell_width
+        d_rate_d_pf = -np.einsum("zp,zx->px", weights, di_dpf) * cell_width
         if n_nodes > 1:
             conductance = np.broadcast_to(self.conductivity.sigma(T), (n_x,)) / spacing
+            d_conductance = np.broadcast_to(self.conductivity.sigma.grad_T(T), (n_x,)) / spacing
             for k in range(1, n_nodes):  # ionic current on the face between nodes k-1 and k
                 d_rate_d_potential[k - 1, k] += conductance
                 d_rate_d_potential[k - 1, k - 1] -= conductance
                 d_rate_d_potential[k, k] -= conductance
                 d_rate_d_potential[k, k - 1] += conductance
+                d_current = d_conductance * (potential[k] - potential[k - 1])
+                d_rate_d_T[k - 1] += d_current
+                d_rate_d_T[k] -= d_current
         d_rate_d_potential /= denominator[:, None]
+        d_rate_d_T /= denominator
+        d_rate_d_pf /= denominator
         d_rate_d_concentrations = (
             -np.einsum("zp,szx->pszx", weights, di_dc) * cell_width / denominator[:, None, None]
         )
@@ -762,6 +790,10 @@ class Layer(layers.Layer):
             "end_current": d_end,
             "source_potential": np.einsum("s,zx,zp->szpx", mol_per_charge, di_deta, weights),
             "source_concentrations": np.einsum("s,tzx->sztx", mol_per_charge, di_dc),
+            "temperature": d_rate_d_T,
+            "pol_factor": d_rate_d_pf,
+            "source_temperature": np.einsum("s,zx->szx", mol_per_charge, di_dT),
+            "source_pol_factor": np.einsum("s,zx->szx", mol_per_charge, di_dpf),
         }
 
     def gas_balance_jacobian(
@@ -788,7 +820,10 @@ class Layer(layers.Layer):
             ``"concentrations"`` (S, Z, S, Z, n_x) and ``"channel"`` (S, Z, S, n_x):
             derivatives of dc/dt [1/s]; ``"flux_concentrations"`` (S, Z+1, S, Z, n_x)
             and ``"flux_channel"`` (S, Z+1, S, n_x): derivatives of the face fluxes
-            [m/s]; ``"source"``: 1 / epsilon
+            [m/s]; ``"temperature"`` (S, Z, n_x) and ``"flux_temperature"``
+            (S, Z+1, n_x): derivatives w.r.t. a scalar temperature; ``"source"``:
+            1 / epsilon; ``"boundary_flux"``: 1 / (dz epsilon), the derivative of the
+            first node w.r.t. start_flux (the last node w.r.t. end_flux has the opposite sign)
         """
         transport = self.porous_transport()
         if not isinstance(transport, FluxGradients):
@@ -800,11 +835,13 @@ class Layer(layers.Layer):
         spacing = self.delta / n_z
         d_flux = np.zeros((n_species, n_z + 1, n_species, n_z, n_x))
         d_flux_channel = np.zeros((n_species, n_z + 1, n_species, n_x))
+        d_flux_T = np.zeros((n_species, n_z + 1, n_x))
         if n_z > 1:
             blocks = transport.flux_partials(
                 T, gas, (c[:, :-1] + c[:, 1:]) / 2, (c[:, 1:] - c[:, :-1]) / spacing
             )
             Gc, Gg = blocks["concentrations"], blocks["concentration_gradient"]  # (S, S, Z-1, n_x)
+            d_flux_T[:, 1:-1] = blocks["temperature"]
             for k in range(1, n_z):
                 d_flux[:, k, :, k - 1] = Gc[:, :, k - 1] / 2 - Gg[:, :, k - 1] / spacing
                 d_flux[:, k, :, k] = Gc[:, :, k - 1] / 2 + Gg[:, :, k - 1] / spacing
@@ -817,11 +854,77 @@ class Layer(layers.Layer):
             Gc, Gg = blocks["concentrations"], blocks["concentration_gradient"]  # (S, S, n_x)
             d_flux[:, face, :, node] += Gc / 2 + direction * Gg * 2 / spacing
             d_flux_channel[:, face] = Gc / 2 - direction * Gg * 2 / spacing
+            d_flux_T[:, face] = blocks["temperature"]
         scale = -1 / (spacing * transport.epsilon)
         return {
             "concentrations": scale * (d_flux[:, 1:] - d_flux[:, :-1]),
             "channel": scale * (d_flux_channel[:, 1:] - d_flux_channel[:, :-1]),
+            "temperature": scale * (d_flux_T[:, 1:] - d_flux_T[:, :-1]),
             "flux_concentrations": d_flux,
             "flux_channel": d_flux_channel,
+            "flux_temperature": d_flux_T,
             "source": 1 / transport.epsilon,
+            "boundary_flux": -scale,
         }
+
+
+def interface_flux_jacobian(first, second, c_first, c_second, T, gas):
+    r"""
+    Partial derivatives of :func:`nest.layers.interface_flux`.
+
+    Same arguments as :func:`nest.layers.interface_flux`, with a scalar temperature;
+    both layers need transport laws with flux gradients
+    (:class:`nest.grad.transports.FluxGradients`).
+
+    .. math:: N = -\left(\Delta z_1 M_1^{-1} + \Delta z_2 M_2^{-1}\right)^{-1} \Delta c
+
+    Returns
+    -------
+    dict
+        ``"first"`` and ``"second"`` (S, S, n_x): derivatives w.r.t. the
+        concentrations of the last node of first and the first node of second [m/s];
+        ``"temperature"`` (S, n_x) [mol/(m^2 s K)]
+    """
+    d1 = first.delta / c_first.shape[1] / 2
+    d2 = second.delta / c_second.shape[1] / 2
+    c1, c2 = np.asarray(c_first, dtype=float)[:, -1], np.asarray(c_second, dtype=float)[:, 0]
+    face = (d2 * c1 + d1 * c2) / (d1 + d2)
+    transports = (first.porous_transport(), second.porous_transport())
+    for transport in transports:
+        if not isinstance(transport, FluxGradients):
+            raise NotImplementedError(
+                f"{type(transport).__name__} has no flux gradients; use a nest.grad transport law"
+            )
+    weights = (d2 / (d1 + d2), d1 / (d1 + d2))
+    if layers._same_transport(*transports):
+        blocks = transports[0].flux_partials(T, gas, face, (c2 - c1) / (d1 + d2))
+        Gc, Gg = blocks["concentrations"], blocks["concentration_gradient"]
+        return {
+            "first": Gc * weights[0] - Gg / (d1 + d2),
+            "second": Gc * weights[1] + Gg / (d1 + d2),
+            "temperature": np.asarray(blocks["temperature"]),
+        }
+
+    # Series resistances of the two half cells; each flux law is linear in the gradient
+    zero = np.zeros_like(c1)
+    inverse_M = [
+        np.linalg.inv(-np.moveaxis(t.flux_partials(T, gas, face, zero)["concentration_gradient"], -1, 0))
+        for t in transports
+    ]  # (n_x, S, S)
+    K = np.linalg.inv(d1 * inverse_M[0] + d2 * inverse_M[1])
+    flux = -np.einsum("xij,jx->ix", K, c2 - c1)
+    d_face = np.zeros_like(K)
+    d_T = np.zeros(flux.shape)
+    for d, inv, transport in zip((d1, d2), inverse_M, transports):
+        gradient = np.einsum("xij,jx->ix", inv, flux)  # M^-1 N, minus the half-cell gradient
+        blocks = transport.flux_partials(T, gas, face, gradient)
+        K_inv = np.einsum("xij,xjk->xik", K, inv) * d
+        d_face -= np.einsum("xij,jkx->xik", K_inv, blocks["concentrations"])
+        d_T -= np.einsum("xij,jx->ix", K_inv, np.asarray(blocks["temperature"]))
+    d_face = np.moveaxis(d_face, 0, -1)
+    K = np.moveaxis(K, 0, -1)
+    return {
+        "first": K + d_face * weights[0],
+        "second": -K + d_face * weights[1],
+        "temperature": d_T,
+    }
