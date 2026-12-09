@@ -87,11 +87,12 @@ def _ni_case(m):
 
 CLASS_INPUTS = {
     degradation.NoDegradation: [{"m": 0.5, "state": state(), "time": 10.0}],
-    # Radii [μm]: percolation clipped at 0.01 (0.08, 0.7), both p in the power-law
-    # branch (0.25, 0.4), above r_ed_max = 0.5 μm (0.52, 0.7).
+    # Radii [μm] against r0_el = 0.35 μm: z_ij on the Chen branch (0.08, 0.25) and the
+    # Suzuki-Oshima branch (0.4, 0.52, 0.7); Ni percolation factor 1 (z_ii > 2: 0.08,
+    # 0.25, 0.4) and normal (0.52, 0.7); above r_ed_max = 0.5 μm (0.52, 0.7).
     degradation.NickelAgglomeration: [_ni_case(m) for m in (0.08, 0.25, 0.4, 0.52, 0.7)]
     + [
-        # z_ii above 4.236 (p_i = 1) and below 1.764 (p_i = 0) for i = electrolyte
+        # i = electrolyte, with a large and a small Ni radius (both z_ij branches)
         {**_ni_case(0.25), "psi_i": 0.6, "psi_j": 0.4, "r_i": 350e-9, "r_j": 0.7e-6},
         {**_ni_case(0.25), "psi_i": 0.6, "psi_j": 0.4, "r_i": 350e-9, "r_j": 0.08e-6},
     ],

@@ -12,6 +12,9 @@ from nest.constants import F, R
 from nest.grad._utils import as_output, central_difference, normalize_jacobian
 from nest.grad.differentiable import differentiable
 
+_PERCOLATION_SCALE = 0.40
+"""Standard deviation of the percolation factor in :meth:`nest.degradation.NickelAgglomeration.l_tpb_eff`."""
+
 PARTIALS = ("m", "T", "P", "j", "V", "n_fuel", "eta_fuel")
 """Variables returned by :meth:`DegradationGradients.material_dt_partials`."""
 
@@ -254,6 +257,37 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         """
         return as_output(super().z_ij(psi_i, psi_j, r_i, r_j))
 
+    def _z_ij_partials(self, psi_i, psi_j, r_i, r_j):
+        """
+        Partial derivatives of :meth:`z_ij` w.r.t. both radii, on the branch of the base model.
+
+        Parameters
+        ----------
+        psi_i, psi_j : float
+            solid volume fractions of i and j [-]
+        r_i, r_j : float
+            mean particle radii of i and j [m]
+
+        Returns
+        -------
+        tuple of float
+            ``(dz/dr_i, dz/dr_j)`` [1/m]
+        """
+        # z_ij = h(p) * g with p = r_i / r_j and g = b / (a + b)
+        a, b = psi_i / r_i, psi_j / r_j
+        g = b / (a + b)
+        dg_i, dg_j = a * b / (r_i * (a + b) ** 2), -a * b / (r_j * (a + b) ** 2)
+        p = r_i / r_j
+        if p <= 1:  # Chen et al.: h = z_bar (1 + p^2) / 2
+            h, dh_dp = 0.5 * self.z_bar * (1 + p**2), self.z_bar * p
+        else:  # Suzuki and Oshima: h = 3 (2 - sqrt 3) (p + 1) / (1 + p - s), s = sqrt(p (p + 2))
+            s = np.sqrt(p * (p + 2))
+            c = 3 * (2 - np.sqrt(3))
+            h = c * (p + 1) / (1 + p - s)
+            dh_dp = c / (s * (1 + p - s) ** 2)  # (p + 1)^2 - s^2 = 1
+        dp_i, dp_j = 1 / r_j, -r_i / r_j**2
+        return dh_dp * dp_i * g + h * dg_i, dh_dp * dp_j * g + h * dg_j
+
     @z_ij.grad("r_i")
     def _z_ij_grad_r_i(self, psi_i, psi_j, r_i, r_j):
         r"""
@@ -262,13 +296,9 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         Returns
         -------
         float
-            derivative [1/m]
+            derivative [1/m]; one-sided at ``r_i = r_j``, where the branch switches
         """
-        # z_ij = z_bar * h * g with h = (1 + r_i^2/r_j^2)/2 and g = b/(a + b)
-        a, b = psi_i / r_i, psi_j / r_j
-        h, g = 0.5 * (1 + r_i**2 / r_j**2), b / (a + b)
-        dh, dg = r_i / r_j**2, a * b / (r_i * (a + b) ** 2)
-        return as_output(self.z_bar * (dh * g + h * dg))
+        return as_output(self._z_ij_partials(psi_i, psi_j, r_i, r_j)[0])
 
     @z_ij.grad("r_j")
     def _z_ij_grad_r_j(self, psi_i, psi_j, r_i, r_j):
@@ -278,80 +308,9 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         Returns
         -------
         float
-            derivative [1/m]
+            derivative [1/m]; one-sided at ``r_i = r_j``, where the branch switches
         """
-        a, b = psi_i / r_i, psi_j / r_j
-        h, g = 0.5 * (1 + r_i**2 / r_j**2), b / (a + b)
-        dh, dg = -(r_i**2) / r_j**3, -a * b / (r_j * (a + b) ** 2)
-        return as_output(self.z_bar * (dh * g + h * dg))
-
-    def _p_i_grad_z(self, z):
-        """
-        Derivative of the percolation probability w.r.t. the coordination number.
-
-        Parameters
-        ----------
-        z : float
-            coordination number between i,i [-]
-
-        Returns
-        -------
-        float
-            derivative; 0 outside the middle branch of
-            :meth:`nest.degradation.NickelAgglomeration.p_i`
-        """
-        if z > 4.236 or z <= 1.764:
-            return 0.0
-        return 3.7 / 2.472 * ((4.236 - z) / 2.472) ** 2.7
-
-    @differentiable
-    def p_i(self, psi_i, psi_j, r_i, r_j):
-        """
-        Percolation probability of i-particle [-], see :meth:`nest.degradation.NickelAgglomeration.p_i`.
-
-        Parameters
-        ----------
-        psi_i : float
-            solid volume fraction of i [-]
-        psi_j : float
-            solid volume fraction of j [-]
-        r_i : float
-            mean particle radius of i [m]
-        r_j : float
-            mean particle radius of j [m]
-
-        Returns
-        -------
-        float
-            percolation probability of i-particle [-]
-        """
-        return as_output(super().p_i(psi_i, psi_j, r_i, r_j))
-
-    @p_i.grad("r_i")
-    def _p_i_grad_r_i(self, psi_i, psi_j, r_i, r_j):
-        r"""
-        :math:`\nabla_{r_i}` :meth:`~nest.grad.degradation.NickelAgglomeration.p_i`
-
-        Returns
-        -------
-        float
-            derivative [1/m]; 0 outside the middle (power-law) branch
-        """
-        z = self.z_ii(psi_i, psi_j, r_i, r_j)
-        return as_output(self._p_i_grad_z(z) * self.z_ii.grad_r_i(psi_i, psi_j, r_i, r_j))
-
-    @p_i.grad("r_j")
-    def _p_i_grad_r_j(self, psi_i, psi_j, r_i, r_j):
-        r"""
-        :math:`\nabla_{r_j}` :meth:`~nest.grad.degradation.NickelAgglomeration.p_i`
-
-        Returns
-        -------
-        float
-            derivative [1/m]; 0 outside the middle (power-law) branch
-        """
-        z = self.z_ii(psi_i, psi_j, r_i, r_j)
-        return as_output(self._p_i_grad_z(z) * self.z_ii.grad_r_j(psi_i, psi_j, r_i, r_j))
+        return as_output(self._z_ij_partials(psi_i, psi_j, r_i, r_j)[1])
 
     @differentiable
     def l_tpb(self, r_ed):
@@ -380,11 +339,13 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         float
             derivative [1/m^3]
         """
-        # l_tpb = c * z_ed_el(r_ed) / r_ed^2 with c independent of r_ed
+        # l_tpb = c * min(r_ed, r0_el) * z_ed_el(r_ed) / r_ed^3 with c independent of r_ed
         c = 1.5 * np.sin(self.theta) * (1 - self.epsilon) * self.psi_ed
         z = self.z_ij(self.psi_ed, self.psi_el, r_ed, self.r0_el)
         dz = self.z_ij.grad_r_i(self.psi_ed, self.psi_el, r_ed, self.r0_el)
-        return as_output(c * (dz / r_ed**2 - 2 * z / r_ed**3))
+        neck = min(r_ed, self.r0_el)
+        dneck = 1.0 if r_ed < self.r0_el else 0.0
+        return as_output(c * ((dneck * z + neck * dz) / r_ed**3 - 3 * neck * z / r_ed**4))
 
     @differentiable
     def l_tpb_eff(self, r_ed):
@@ -411,16 +372,16 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         Returns
         -------
         float
-            derivative [1/m^3]; the percolation part is constant while
-            ``p_ed * p_el`` is clipped at 0.01
+            derivative [1/m^3]; the Ni percolation factor is constant (1) while
+            ``z_ii > 2``, and the YSZ factor does not depend on ``r_ed``
         """
-        p_ed = self.p_i(self.psi_ed, self.psi_el, r_ed, self.r0_el)
-        p_el = self.p_i(self.psi_el, self.psi_ed, self.r0_el, r_ed)
-        value = self.l_tpb.grad_r_ed(r_ed) * max(p_ed * p_el, 0.01)
-        if p_ed * p_el > 0.01:
-            dp_ed = self.p_i.grad_r_i(self.psi_ed, self.psi_el, r_ed, self.r0_el)
-            dp_el = self.p_i.grad_r_j(self.psi_el, self.psi_ed, self.r0_el, r_ed)
-            value += self.l_tpb(r_ed) * (dp_ed * p_el + p_ed * dp_el)
+        ratio = self.l_tpb_eff(r_ed) / self.l_tpb(r_ed)  # p_ni * p_ysz
+        value = self.l_tpb.grad_r_ed(r_ed) * ratio
+        z = self.z_ii(self.psi_ed, self.psi_el, r_ed, self.r0_el)
+        if z <= 2:
+            # p_ni = N(z; 2, sigma), so dp_ni/dz = -(z - 2) / sigma^2 * p_ni
+            dz = self.z_ii.grad_r_i(self.psi_ed, self.psi_el, r_ed, self.r0_el)
+            value += self.l_tpb(r_ed) * ratio * (-(z - 2) / _PERCOLATION_SCALE**2) * dz
         return as_output(value)
 
     @differentiable
@@ -465,7 +426,7 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         # Only the TPB area A_el depends on the radius via s_el(Z_el_ed);
         # n_tot * xi_el is independent of it.
         rho = m / 1e6
-        Z_el_el = self.z_ii(self.psi_el, self.psi_el, self.r0_el, self.r0_el)
+        Z_el_el = self.z_ii(self.psi_el, self.psi_ed, self.r0_el, self.r0_ed)
         Z_el_ed = self.z_ij(self.psi_el, self.psi_ed, self.r0_el, rho)
         dZ_el_ed = self.z_ij.grad_r_j(self.psi_el, self.psi_ed, self.r0_el, rho)
         s_el = 2 - (1 - np.cos(self.theta)) * (Z_el_el + Z_el_ed)
