@@ -203,6 +203,143 @@ class SteadyStateSolver(steadystate.SteadyStateSolver):
         return SteadyLinearization(problem, result)
 
 
+class TransientSolver(time_integrator.TransientSolver):
+    """
+    Transient solver at frozen degradation with the analytical Jacobian.
+
+    Same parameters as :class:`nest.solvers.time_integrator.TransientSolver`, plus
+    ``jacobian``; the default steady solver is :class:`SteadyStateSolver`.
+
+    Parameters
+    ----------
+    jacobian : str, optional
+        "analytic" (default) or "finite_difference". It is used with "BDF" and
+        "Radau" unless options give a jac; cells the analytical Jacobian does not
+        cover (:func:`supports_analytic_jacobian`) use finite differences, with a
+        warning.
+    """
+
+    def __init__(self, steady_solver=None, method="BDF", rtol=1e-6, atol=1e-9, jacobian="analytic"):
+        if jacobian not in ("analytic", "finite_difference"):
+            raise ValueError(f"jacobian must be 'analytic' or 'finite_difference', not {jacobian!r}")
+        super().__init__(
+            steady_solver=SteadyStateSolver() if steady_solver is None else steady_solver,
+            method=method,
+            rtol=rtol,
+            atol=atol,
+        )
+        self.jacobian = jacobian
+        self._analytic = False
+        self._warned = False
+
+    def solve(self, cell, boundary, time, mode="voltage", initial_state=None, degradation=None,
+              options=None, circuit=None):
+        """
+        Integrate the cell state in time, as the base solver.
+
+        Returns
+        -------
+        TimeResult
+            as :meth:`nest.solvers.time_integrator.TransientSolver.solve`
+        """
+        analytic = (
+            self.jacobian == "analytic"
+            and self.method in time_integrator._SPARSE_JACOBIAN_METHODS
+            and "jac" not in (options or {})
+        )
+        if analytic and not supports_analytic_jacobian(cell):
+            if not self._warned:
+                warnings.warn(
+                    "analytic Jacobian not available for this cell (needs a "
+                    "nest.grad.cell.Cell); using finite differences",
+                    stacklevel=2,
+                )
+                self._warned = True
+            analytic = False
+        self._analytic = analytic
+        try:
+            return super().solve(
+                cell, boundary, time, mode=mode, initial_state=initial_state,
+                degradation=degradation, options=options, circuit=circuit,
+            )
+        finally:
+            self._analytic = False
+
+    def _integrate(self, time, y0, options=None, **kwargs):
+        # Each segment's finite-difference jac is replaced by the analytical one
+        if self._analytic:
+            options = dict(options or {})
+            options["jac"] = lambda t, z: self.rhs_jacobian(t, z, **kwargs)
+        return super()._integrate(time, y0, options, **kwargs)
+
+    def rhs_jacobian(self, t, y, **kwargs):
+        r"""
+        Jacobian of :meth:`rhs` w.r.t. the scaled state.
+
+        .. math:: \frac{\partial \dot z}{\partial z} = S^{-1} \left(\frac{\partial f}{\partial x} + \frac{\partial f}{\partial V} \frac{\partial V}{\partial x}\right) S
+
+        Parameters
+        ----------
+        t : float
+            time [s]
+        y : numpy.ndarray
+            scaled state, followed by the circuit current and capacitor voltage with
+            a circuit
+        **kwargs
+            as :meth:`rhs`
+
+        Returns
+        -------
+        scipy.sparse.csc_matrix
+            Jacobian, shape (y.size, y.size)
+        """
+        cell = kwargs["cell"]
+        boundary = kwargs["boundary"]
+        y_scale = kwargs["y_scale"]
+        degradation = kwargs["degradation"]
+        terms = kwargs.get("terms")
+        mode = kwargs["mode"]
+        start, end = kwargs["segment"]
+        circuit = kwargs.get("circuit")
+        t_load = min(t, np.nextafter(end, start))
+
+        x = y * y_scale
+        j = None
+        if circuit is not None:
+            x, (current, _) = x[:-2], x[-2:]
+            j = current / cell.area
+        state = kwargs["template"].from_vector(x)
+        point = copy.copy(boundary)
+        point.V = self._voltage(cell, state, boundary, t_load, mode, degradation, terms, j)
+        d_state, d_voltage = cell.state_derivative_jacobian(state, point, degradation, terms)
+        n_cell = x.size
+
+        # dV/d(state) and dV/d(current): zero under a held voltage
+        d_V = np.zeros(y.size)
+        if mode == "current":
+            resistance = cell.resistance(float(boundary.T), degradation) if terms is None else terms.resistance
+            conductance = np.broadcast_to(1 / np.asarray(resistance, dtype=float), (cell.elements,))
+            indices, _ = cell._indices(state)
+            weight = conductance / np.sum(conductance)
+            d_V[indices["pa"][0]] += weight
+            d_V[indices["pf"][-1]] -= weight
+            if circuit is not None:
+                d_V[n_cell] = -1 / (cell.area * np.mean(conductance))
+
+        if circuit is not None:
+            d_state = scipy.sparse.block_diag((d_state, scipy.sparse.csr_matrix((2, 2))))
+            d_voltage = np.r_[d_voltage, 1 / circuit.inductance, 0.0]
+            circuit_rows = scipy.sparse.csr_matrix(
+                ([-circuit.resistance / circuit.inductance, -1 / circuit.inductance, 1 / circuit.capacitance],
+                 ([n_cell, n_cell, n_cell + 1], [n_cell, n_cell + 1, n_cell])),
+                shape=(y.size, y.size),
+            )
+            d_state = d_state + circuit_rows
+        jacobian = d_state + scipy.sparse.csr_matrix(d_voltage[:, None]) @ scipy.sparse.csr_matrix(d_V[None, :])
+        scale = scipy.sparse.diags(y_scale)
+        return scipy.sparse.csc_matrix(scipy.sparse.diags(1 / y_scale) @ jacobian @ scale)
+
+
 @dataclass
 class Sensitivity:
     """
