@@ -84,8 +84,9 @@ def test_boundary_sensitivity_matches_resolves(case, mode):
     n_states = result.cell_state.to_vector().size
     for name, index in parameters:
         value = np.ravel(getattr(point, name))[index]
-        # the currents barely move with the pressures: larger steps to clear the solver tolerance
-        step = (1e-3 if name.endswith("pressure") else 1e-5) * abs(value)
+        # the currents barely move with the pressures: larger steps to clear the solver
+        # tolerance; 3e-3 is the bottom of the error's V (roundoff below, truncation above)
+        step = (3e-3 if name.endswith("pressure") else 1e-5) * abs(value)
         up = _solve(
             model, _moved(point, name, index, step), mode, start=result.cell_state
         )
