@@ -6,7 +6,7 @@ import numpy as np
 import numpy.typing as npt
 
 from nest.boundary import BoundaryData
-from nest.cell import Cell, CellState
+from nest.cell import Cell, CellState, FrozenTerms
 from nest.solvers.abstract import NestResult, Solver
 from nest.solvers.steadystate import SteadyStateSolver
 
@@ -64,7 +64,12 @@ class FrequencyResult(NestResult):
 class FrequencySolver(Solver):
     @abstractmethod
     def solve(
-        self, cell: Cell, boundary: BoundaryData, frequency: float | np.ndarray
+        self,
+        cell: Cell,
+        boundary: BoundaryData,
+        frequency: float | np.ndarray,
+        cell_state: CellState | None = None,
+        degradation: np.ndarray | None = None,
     ) -> FrequencyResult:
         """
         Frequency Solver method
@@ -102,6 +107,8 @@ class ImpendanceSolver(FrequencySolver):
         z: np.ndarray,
         voltage: float,
         y_scale: np.ndarray,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> np.ndarray:
         """
         Scaled state derivative at scaled state z and voltage.
@@ -115,7 +122,7 @@ class ImpendanceSolver(FrequencySolver):
         operating_point = copy.copy(boundary)
         operating_point.V = voltage
         derivatives = cell._voltage_state_derivative(
-            state.from_vector(z * y_scale), operating_point
+            state.from_vector(z * y_scale), operating_point, degradation, terms
         )
         return derivatives.to_vector() / y_scale
 
@@ -127,6 +134,8 @@ class ImpendanceSolver(FrequencySolver):
         z: np.ndarray,
         voltage: float,
         y_scale: np.ndarray,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> float:
         """
         Mean current density at scaled state z and voltage.
@@ -140,7 +149,12 @@ class ImpendanceSolver(FrequencySolver):
         return float(
             np.mean(
                 self.steady_solver._current_density(
-                    cell, state.from_vector(z * y_scale), voltage, float(boundary.T)
+                    cell,
+                    state.from_vector(z * y_scale),
+                    voltage,
+                    float(boundary.T),
+                    degradation,
+                    terms,
                 )
             )
         )
@@ -151,6 +165,8 @@ class ImpendanceSolver(FrequencySolver):
         boundary: BoundaryData,
         state: CellState,
         y_scale: np.ndarray,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> np.ndarray:
         r"""
         State Jacobian A of the scaled state derivative.
@@ -165,13 +181,17 @@ class ImpendanceSolver(FrequencySolver):
         .. math:: A_{ik} = \partial \dot z_i / \partial z_k
         """
         z, voltage = state.to_vector() / y_scale, float(boundary.V)
-        f0 = self._derivative(cell, boundary, state, z, voltage, y_scale)
+        f0 = self._derivative(
+            cell, boundary, state, z, voltage, y_scale, degradation, terms
+        )
         step = self._step(z)
         jacobian = np.empty((z.size, z.size))
         for k in range(z.size):
             z_step = z.copy()
             z_step[k] += step[k]
-            f = self._derivative(cell, boundary, state, z_step, voltage, y_scale)
+            f = self._derivative(
+                cell, boundary, state, z_step, voltage, y_scale, degradation, terms
+            )
             jacobian[:, k] = (f - f0) / step[k]
         return jacobian
 
@@ -181,6 +201,8 @@ class ImpendanceSolver(FrequencySolver):
         boundary: BoundaryData,
         state: CellState,
         y_scale: np.ndarray,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> np.ndarray:
         r"""
         Voltage gradient B of the scaled state derivative.
@@ -196,8 +218,12 @@ class ImpendanceSolver(FrequencySolver):
         """
         z, voltage = state.to_vector() / y_scale, float(boundary.V)
         step = float(self._step(voltage))
-        f0 = self._derivative(cell, boundary, state, z, voltage, y_scale)
-        f = self._derivative(cell, boundary, state, z, voltage + step, y_scale)
+        f0 = self._derivative(
+            cell, boundary, state, z, voltage, y_scale, degradation, terms
+        )
+        f = self._derivative(
+            cell, boundary, state, z, voltage + step, y_scale, degradation, terms
+        )
         return (f - f0) / step
 
     def _get_state_to_current(
@@ -206,6 +232,8 @@ class ImpendanceSolver(FrequencySolver):
         boundary: BoundaryData,
         state: CellState,
         y_scale: np.ndarray,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> np.ndarray:
         r"""
         Sensitivity C of the mean current density to the scaled state.
@@ -220,13 +248,17 @@ class ImpendanceSolver(FrequencySolver):
         .. math:: C_k = \partial \bar{j} / \partial z_k
         """
         z, voltage = state.to_vector() / y_scale, float(boundary.V)
-        j0 = self._mean_current(cell, boundary, state, z, voltage, y_scale)
+        j0 = self._mean_current(
+            cell, boundary, state, z, voltage, y_scale, degradation, terms
+        )
         step = self._step(z)
         gradient = np.empty(z.size)
         for k in range(z.size):
             z_step = z.copy()
             z_step[k] += step[k]
-            j = self._mean_current(cell, boundary, state, z_step, voltage, y_scale)
+            j = self._mean_current(
+                cell, boundary, state, z_step, voltage, y_scale, degradation, terms
+            )
             gradient[k] = (j - j0) / step[k]
         return gradient
 
@@ -236,6 +268,8 @@ class ImpendanceSolver(FrequencySolver):
         boundary: BoundaryData,
         state: CellState,
         y_scale: np.ndarray,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> float:
         r"""
         Direct sensitivity D of the mean current density to the voltage.
@@ -251,8 +285,12 @@ class ImpendanceSolver(FrequencySolver):
         """
         z, voltage = state.to_vector() / y_scale, float(boundary.V)
         step = float(self._step(voltage))
-        j0 = self._mean_current(cell, boundary, state, z, voltage, y_scale)
-        j = self._mean_current(cell, boundary, state, z, voltage + step, y_scale)
+        j0 = self._mean_current(
+            cell, boundary, state, z, voltage, y_scale, degradation, terms
+        )
+        j = self._mean_current(
+            cell, boundary, state, z, voltage + step, y_scale, degradation, terms
+        )
         return (j - j0) / step
 
     @staticmethod
@@ -279,7 +317,12 @@ class ImpendanceSolver(FrequencySolver):
         return np.linalg.solve(systems, rhs)[..., 0] @ C
 
     def _get_current(
-        self, cell: Cell, boundary: BoundaryData, cell_state: CellState
+        self,
+        cell: Cell,
+        boundary: BoundaryData,
+        cell_state: CellState,
+        degradation: np.ndarray | None = None,
+        terms: FrozenTerms | None = None,
     ) -> np.ndarray:
         """
         Local current density along the channel at boundary.V.
@@ -291,7 +334,12 @@ class ImpendanceSolver(FrequencySolver):
 
         """
         return self.steady_solver._current_density(
-            cell, cell_state, float(boundary.V), float(boundary.T)
+            cell,
+            cell_state,
+            float(boundary.V),
+            float(boundary.T),
+            degradation,
+            terms,
         )
 
     def solve(
@@ -300,6 +348,7 @@ class ImpendanceSolver(FrequencySolver):
         boundary: BoundaryData,
         frequency: float | np.ndarray,
         cell_state: CellState | None = None,
+        degradation: np.ndarray | None = None,
     ) -> FrequencyResult:
         r"""
         Small-signal impedance around the steady state at boundary.V.
@@ -314,6 +363,9 @@ class ImpendanceSolver(FrequencySolver):
             Frequencies [Hz].
         cell_state : CellState, optional
             Steady state at boundary.V; solved with steady_solver when None.
+        degradation : np.ndarray, optional
+            Frozen degradation material variables (layout of
+            Cell.degradation_by_layer); None (default) for no degradation.
 
         Returns
         -------
@@ -333,16 +385,25 @@ class ImpendanceSolver(FrequencySolver):
         frequency = np.atleast_1d(np.asarray(frequency, dtype=float))
         omega = 2 * np.pi * frequency
         voltage = float(boundary.V)
+        terms = cell.frozen_terms(float(boundary.T), degradation)
 
         if cell_state is None:
-            solution = self.steady_solver.solve(cell, boundary, "voltage")
+            solution = self.steady_solver.solve(
+                cell, boundary, "voltage", degradation=degradation
+            )
             cell_state = solution.cell_state
             current = solution.current_density
         else:
-            current = self._get_current(cell, boundary, cell_state)
+            current = self._get_current(
+                cell,
+                boundary,
+                cell_state,
+                degradation,
+                terms,
+            )
 
         y_scale, _ = self.steady_solver._scales(cell, boundary, cell_state)
-        args = (cell, boundary, cell_state, y_scale)
+        args = (cell, boundary, cell_state, y_scale, degradation, terms)
         state_jacobian = self._get_jacobian(*args)
         voltage_gradient = self._get_gradient(*args)
         state_converter = self._get_state_to_current(*args)
