@@ -55,10 +55,7 @@ Issues = "https://github.com/dtudk/nest-soc/issues"
 include = ["nest*"]
 
 [tool.ty.src]
-exclude = [
-    "examples/tutorials/**/*.ipynb",
-    "nest/grad/_marching_cell.py",  # parked, not part of the API
-]
+exclude = ["examples/tutorials/**/*.ipynb"]
 
 [dependency-groups]
 dev = [

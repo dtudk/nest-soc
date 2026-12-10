@@ -7,6 +7,7 @@ Gradient values are checked against finite differences in ``test_gradients.py``
 
 import numpy as np
 import pytest
+import scipy.linalg
 
 from nest import layers as base_layers
 from nest import properties as base_properties
@@ -92,8 +93,22 @@ def test_binary_fick_matches_base(gas_species):
     )
 
 
-def test_stefan_maxwell_gradients_not_implemented():
+@pytest.mark.parametrize(
+    ("gas_species", "J", "P"),
+    [
+        (("H2", "H2O"), np.array([-0.02, 0.02]), np.array([4.0e4, 6.0e4])),
+        (("O2",), np.array([-0.005]), np.array([2.0e4, 8.0e4])),
+    ],
+)
+def test_stefan_maxwell_exact_solution_matches_base(gas_species, J, P):
+    # The gradients differentiate the exact solution of dP_dl: it must be what the
+    # base model integrates numerically
     transport = transports.StefanMaxwell(1e-6, 0.3, 3.0)
-    with pytest.raises(NotImplementedError):
-        transport.dP_dl.grad_P(np.array([-0.02, 0.02]), 950.0, np.array([4e4, 6e4]),
-                               properties.Mixture((species.H2, species.H2O)), 1e-3)
+    gas = properties.Mixture(tuple(getattr(species, s) for s in gas_species))
+    base = base_transports.StefanMaxwell(1e-6, 0.3, 3.0).dP_dl(J, 950.0, P, gas, 1e-3)
+    if len(gas_species) == 1:
+        pure = transport._pure(J, 950.0, P, gas, 1e-3)
+        exact = P + pure["g"] * pure["w"]
+    else:
+        exact = scipy.linalg.expm(transport._exponential(J, 950.0, P, gas, 1e-3)["K"]) @ P
+    np.testing.assert_allclose(exact, base, rtol=1e-6)

@@ -84,14 +84,9 @@ EXCLUDE = set()
 # Messages (regex) of expected warnings, ignored while computing the gradients.
 EXPECTED_WARNINGS = set()
 
-# Parked until nest.grad.cell is rewritten on dev's solvers.
-PARKED_MODULES = {"nest.grad._marching_cell"}
-PARKED_CASES = {"cases_cell"}
 
 # Merge the dicts of every cases_*.py next to this file (importable, see conftest.py).
 for _path in sorted(Path(__file__).parent.glob("cases_*.py")):
-    if _path.stem in PARKED_CASES:
-        continue
     _module = importlib.import_module(_path.stem)
     for _name in ("INPUTS", "STEP_FLOOR"):
         globals()[_name].update(getattr(_module, _name, {}))
@@ -116,8 +111,6 @@ def _differentiable_methods():
     """
     found = []
     for module_info in pkgutil.walk_packages(nest.grad.__path__, "nest.grad."):
-        if module_info.name in PARKED_MODULES:
-            continue
         module = importlib.import_module(module_info.name)
         for _, cls in inspect.getmembers(module, inspect.isclass):
             if cls.__module__ != module.__name__:

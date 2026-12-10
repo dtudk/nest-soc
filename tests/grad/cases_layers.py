@@ -70,7 +70,11 @@ CLASS_INPUTS = {
         # O2-only gas with (O2, N2) partial pressures: flux and D broadcast
         {**_BINARY, "P": np.array([2.0e4, 8.0e4]), "gas": O2, "mol_flux": np.array([-0.005])},
     ],
-    transports.StefanMaxwell: [_BINARY],
+    transports.StefanMaxwell: [
+        _BINARY,
+        # O2-only gas with (O2, N2) partial pressures: the closed form of a pure gas
+        {**_BINARY, "P": np.array([2.0e4, 8.0e4]), "gas": O2, "mol_flux": np.array([-0.005])},
+    ],
     transports.FluxGradients: [_FLUX, _FLUX_3, {**_FLUX_3, "temperature": np.array([900.0, 950.0, 1000.0])}],
 }
 

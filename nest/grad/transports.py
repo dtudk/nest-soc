@@ -3,6 +3,7 @@ Porous gas transport with analytical gradients.
 """
 
 import numpy as np
+import scipy.linalg
 
 from nest import transports
 from nest.constants import R
@@ -56,6 +57,49 @@ def _location_jacobian(derivative, x):
     full[:, np.arange(size), np.arange(size)] = derivative.reshape(n, size)
     return as_output(full.reshape((n,) + x_shape + x_shape))
 
+
+def _sm_matrix(J, A):
+    """
+    Matrix of the Stefan-Maxwell pressure equations, ``diag(J) A - diag(A J)``.
+
+    Parameters
+    ----------
+    J : numpy.ndarray
+        molar fluxes, shape ``(n,)``
+    A : numpy.ndarray
+        inverse diffusivities (zero diagonal), shape ``(n, n)``
+
+    Returns
+    -------
+    numpy.ndarray
+        shape ``(n, n)``
+    """
+    return J[:, None] * A - np.diag(A @ J)
+
+
+def _pair_location_jacobian(derivative, x, n_axes):
+    """
+    Full Jacobian of an output with ``n_axes`` leading axes whose locations depend on ``x``.
+
+    Parameters
+    ----------
+    derivative : numpy.ndarray
+        element-wise derivative, shape ``lead + loc``
+    x : float or numpy.ndarray
+        variable; scalar, or of shape ``loc``
+    n_axes : int
+        number of leading (species) axes
+
+    Returns
+    -------
+    float or numpy.ndarray
+        ``derivative`` for scalar ``x``, else shape ``lead + loc + loc``
+    """
+    derivative = np.asarray(derivative, dtype=float)
+    lead = derivative.shape[:n_axes]
+    flat = derivative.reshape((int(np.prod(lead)),) + derivative.shape[n_axes:])
+    full = np.asarray(_location_jacobian(flat, x))
+    return as_output(full.reshape(lead + full.shape[1:]))
 
 def _solve_blocks(A, B):
     """
@@ -653,12 +697,60 @@ class BinaryFick(FluxGradients, transports.BinaryFick, PorousTransport):
 
 
 class StefanMaxwell(FluxGradients, transports.StefanMaxwell, PorousTransport):
-    """
-    Stefan-Maxwell transport; values as :class:`nest.transports.StefanMaxwell`.
+    r"""
+    Stefan-Maxwell transport with analytical gradients.
 
-    Gradients are registered but not implemented yet; they raise
-    :class:`NotImplementedError`.
+    Same parameters as :class:`nest.transports.StefanMaxwell`. The gradients of
+    :meth:`dP_dl` use its exact solution: the total pressure is constant across the
+    layer, so the partial pressures follow a linear system (a matrix exponential);
+    a pure gas has a closed form.
+
+    .. math:: P(\delta) = \exp\left(\frac{\delta R T}{P_{tot}} \left(\mathrm{diag}(J) A - \mathrm{diag}(A J)\right)\right) P(0)
     """
+
+    def _D_eff_terms(self, T, P, gas):
+        """
+        Effective diffusivities and their T- and P-derivatives (element-wise).
+
+        Parameters
+        ----------
+        T : float or numpy.ndarray
+            Temperature [K].
+        P : float or numpy.ndarray
+            Total pressure [Pa].
+        gas : nest.properties.Mixture
+            Mixture of species.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            ``(D, dD_dT, dD_dP)``: shape ``(1,)`` for a pure gas, else ``(n, n) + loc``
+        """
+        gas = _grad_mixture(gas)
+        porosity = self.epsilon / self.tau
+        T_array = np.asarray(T, dtype=float)
+        D_K = [np.asarray(self.D_knudsen(T, s), dtype=float) for s in gas.species]
+        dD_K = [d / (2 * T_array) for d in D_K]  # D_K ~ sqrt(T)
+        if len(gas.species) == 1:
+            D = np.array([porosity * D_K[0]])
+            return D, np.array([porosity * dD_K[0]]), np.zeros_like(D)
+        n = len(gas.species)
+        loc = np.broadcast_shapes(np.shape(T), np.shape(P))
+        D, dD_dT, dD_dP = (np.zeros((n, n) + loc) for _ in range(3))
+        for i in range(n):
+            for j in range(n):
+                D_ij = np.asarray(gas.D_ij(i, j, T, P), dtype=float)
+                dD_ij_dT = np.asarray(gas.D_ij.grad_T(i, j, T, P), dtype=float)
+                dD_ij_dP = np.asarray(gas.D_ij.grad_P(i, j, T, P), dtype=float)
+                # each half: D_ij in series with the Knudsen diffusivity of one species
+                for k in (i, j):
+                    series = 1 / (1 / D_ij + 1 / D_K[k])
+                    D[i, j] += porosity / 2 * series
+                    dD_dT[i, j] += porosity / 2 * (
+                        (series / D_ij) ** 2 * dD_ij_dT + (series / D_K[k]) ** 2 * dD_K[k]
+                    )
+                    dD_dP[i, j] += porosity / 2 * (series / D_ij) ** 2 * dD_ij_dP
+        return D, dD_dT, dD_dP
 
     @differentiable
     def D_eff(self, T, P, gas):
@@ -669,7 +761,7 @@ class StefanMaxwell(FluxGradients, transports.StefanMaxwell, PorousTransport):
         ----------
         T : float
             Temperature [K].
-        P : float
+        P : float or numpy.ndarray
             Pressure [Pa].
         gas : nest.properties.Mixture
             Mixture of species.
@@ -686,24 +778,94 @@ class StefanMaxwell(FluxGradients, transports.StefanMaxwell, PorousTransport):
         r"""
         :math:`\nabla_T` :meth:`~nest.grad.transports.StefanMaxwell.D_eff`
 
-        Raises
-        ------
-        NotImplementedError
-            Always.
+        Returns
+        -------
+        numpy.ndarray
+            Diffusivity derivative [m^2/s.K], full Jacobian.
         """
-        raise NotImplementedError("StefanMaxwell.D_eff.grad_T")
+        D, dD_dT, _ = self._D_eff_terms(T, P, gas)
+        pure = len(_grad_mixture(gas).species) == 1
+        return _pair_location_jacobian(dD_dT, T, 1 if pure else 2)
 
     @D_eff.grad("P")
     def _D_eff_grad_P(self, T, P, gas):
         r"""
         :math:`\nabla_P` :meth:`~nest.grad.transports.StefanMaxwell.D_eff`
 
-        Raises
-        ------
-        NotImplementedError
-            Always.
+        Returns
+        -------
+        numpy.ndarray
+            Diffusivity derivative [m^2/s.Pa], full Jacobian; zeros for a pure gas.
         """
-        raise NotImplementedError("StefanMaxwell.D_eff.grad_P")
+        D, _, dD_dP = self._D_eff_terms(T, P, gas)
+        if len(_grad_mixture(gas).species) == 1:  # pure gas: no pressure dependence
+            return as_output(np.zeros(D.shape + np.shape(P)))
+        return _pair_location_jacobian(dD_dP, P, 2)
+
+    def _exponential(self, mol_flux, T, P, gas, delta):
+        """
+        Linear system of :meth:`dP_dl` for a mixture and its parameter derivatives.
+
+        Parameters
+        ----------
+        mol_flux : numpy.ndarray
+            Molar flux [mol/(m^2 s)], one per species.
+        T : float
+            Temperature [K].
+        P : numpy.ndarray
+            Partial pressures at the start [Pa].
+        gas : nest.properties.Mixture
+            Mixture of species.
+        delta : float
+            Thickness of the porous layer [m].
+
+        Returns
+        -------
+        dict
+            ``"K"`` (the exponent), ``"P"``, ``"J"``, ``"A"`` (inverse diffusivities off
+            the diagonal), ``"scale"`` (delta R T / P_tot), ``"total"``, and the
+            derivatives ``"dA_dT"``, ``"dA_dP"`` of A
+        """
+        P = np.asarray(P, dtype=float)
+        J = np.asarray(mol_flux, dtype=float).reshape(P.shape)
+        total = float(np.sum(P))
+        D, dD_dT, dD_dP = self._D_eff_terms(T, total, gas)
+        off = ~np.eye(P.size, dtype=bool)
+        A, dA_dT, dA_dP = (np.zeros((P.size, P.size)) for _ in range(3))
+        A[off] = 1 / D[off]
+        dA_dT[off] = -dD_dT[off] / D[off] ** 2
+        dA_dP[off] = -dD_dP[off] / D[off] ** 2
+        scale = delta * R * float(T) / total
+        return {
+            "K": scale * _sm_matrix(J, A), "P": P, "J": J, "A": A, "scale": scale,
+            "total": total, "dA_dT": dA_dT, "dA_dP": dA_dP,
+        }
+
+    def _pure(self, mol_flux, T, P, gas, delta):
+        """
+        Closed form of :meth:`dP_dl` for a pure gas and its derivatives.
+
+        Returns
+        -------
+        dict
+            ``"g"`` (rate per entry), ``"w"`` (the integral of 1/P_tot over the
+            layer), ``"s"``, ``"s0"`` (total pressure at the end and start), the flux
+            broadcast and the derivatives of g w.r.t. the flux entries and T
+        """
+        P = np.asarray(P, dtype=float)
+        mol_flux = np.atleast_1d(np.asarray(mol_flux, dtype=float))
+        D, dD_dT, _ = self._D_eff_terms(T, float(np.sum(P)), gas)
+        index = np.broadcast_to(np.arange(mol_flux.size), P.shape)
+        broadcast = np.eye(mol_flux.size)[index]
+        factor = (R * float(T)) ** 2 / D[0]
+        g = mol_flux[index] * factor
+        s0 = float(np.sum(P))
+        s = np.sqrt(s0**2 + 2 * float(np.sum(g)) * delta)
+        return {
+            "g": g, "w": 2 * delta / (s + s0), "s": s, "s0": s0,
+            "dg_dJ": factor * broadcast,
+            "dg_dT": g * (2 / float(T) - dD_dT[0] / D[0]),
+        }
 
     @differentiable
     def dP_dl(self, mol_flux, T, P, gas, delta):
@@ -735,37 +897,63 @@ class StefanMaxwell(FluxGradients, transports.StefanMaxwell, PorousTransport):
         r"""
         :math:`\nabla_{J}` :meth:`~nest.grad.transports.StefanMaxwell.dP_dl`
 
-        Raises
-        ------
-        NotImplementedError
-            Always.
+        Returns
+        -------
+        numpy.ndarray
+            Derivative [Pa m^2 s/mol] of shape ``P.shape + mol_flux.shape``.
         """
-        raise NotImplementedError("StefanMaxwell.dP_dl.grad_mol_flux")
+        if len(_grad_mixture(gas).species) == 1:
+            pure = self._pure(mol_flux, T, P, gas, delta)
+            dw_dG = -pure["w"] ** 2 / (2 * pure["s"])
+            value = pure["dg_dJ"] * pure["w"] + np.outer(pure["g"], pure["dg_dJ"].sum(axis=0)) * dw_dG
+            return as_output(value.reshape(np.shape(P) + np.shape(mol_flux)))
+        system = self._exponential(mol_flux, T, P, gas, delta)
+        n = system["P"].size
+        columns = []
+        for k in range(n):
+            unit = np.eye(n)[k]
+            dM = np.outer(unit, system["A"][k]) - np.diag(system["A"][:, k])
+            columns.append(scipy.linalg.expm_frechet(system["K"], system["scale"] * dM, compute_expm=False) @ system["P"])
+        return as_output(np.stack(columns, axis=1).reshape(np.shape(P) + np.shape(mol_flux)))
 
     @dP_dl.grad("T")
     def _dP_dl_grad_T(self, mol_flux, T, P, gas, delta):
         r"""
         :math:`\nabla_T` :meth:`~nest.grad.transports.StefanMaxwell.dP_dl`
 
-        Raises
-        ------
-        NotImplementedError
-            Always.
+        Returns
+        -------
+        numpy.ndarray
+            Derivative [Pa/K] of shape ``P.shape``.
         """
-        raise NotImplementedError("StefanMaxwell.dP_dl.grad_T")
+        if len(_grad_mixture(gas).species) == 1:
+            pure = self._pure(mol_flux, T, P, gas, delta)
+            dw_dG = -pure["w"] ** 2 / (2 * pure["s"])
+            return as_output(pure["dg_dT"] * pure["w"] + pure["g"] * dw_dG * pure["dg_dT"].sum())
+        system = self._exponential(mol_flux, T, P, gas, delta)
+        dK = system["K"] / float(T) + system["scale"] * _sm_matrix(system["J"], system["dA_dT"])
+        return as_output(scipy.linalg.expm_frechet(system["K"], dK, compute_expm=False) @ system["P"])
 
     @dP_dl.grad("P")
     def _dP_dl_grad_P(self, mol_flux, T, P, gas, delta):
         r"""
         :math:`\nabla_P` :meth:`~nest.grad.transports.StefanMaxwell.dP_dl`
 
-        Raises
-        ------
-        NotImplementedError
-            Always.
+        Returns
+        -------
+        numpy.ndarray
+            Jacobian [-] of shape ``P.shape + P.shape``.
         """
-        raise NotImplementedError("StefanMaxwell.dP_dl.grad_P")
-
+        n = np.size(P)
+        if len(_grad_mixture(gas).species) == 1:
+            pure = self._pure(mol_flux, T, P, gas, delta)
+            dw_ds0 = -pure["w"] ** 2 / (2 * delta) * (pure["s0"] / pure["s"] + 1)
+            return as_output(np.eye(n) + np.outer(pure["g"] * dw_ds0, np.ones(n)))
+        system = self._exponential(mol_flux, T, P, gas, delta)
+        # every entry acts through the total pressure in the scale and in D_eff
+        dK = -system["K"] / system["total"] + system["scale"] * _sm_matrix(system["J"], system["dA_dP"])
+        exponential, frechet = scipy.linalg.expm_frechet(system["K"], dK)
+        return as_output(exponential + np.outer(frechet @ system["P"], np.ones(n)))
 
     def flux_partials(self, temperature, gas, concentrations, concentration_gradient):
         """
