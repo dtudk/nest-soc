@@ -47,6 +47,7 @@ html_theme = "furo"
 # -- Auto-api setup ----------------------------------------------------------
 
 autoapi_dirs = ["../../nest"]
+
 autoapi_template_dir = "_templates/autoapi"  # index.rst lists subpackages next to nest
 autoapi_options = [
     "members",
@@ -56,6 +57,21 @@ autoapi_options = [
     "show-module-summary",
     "special-members",
 ]  # default minus 'imported-members'
+
+
+def _skip_private(app, what, name, obj, skip, options):
+    # "private-members" is needed for the nested _<method>_grad_<v> gradients,
+    # but other private members and modules (e.g. nest.grad._utils) are hidden.
+    short_name = name.rsplit(".", 1)[-1]
+    private = short_name.startswith("_") and not short_name.startswith("__")
+    if private and (what != "method" or "_grad_" not in short_name):
+        return True
+    return skip
+
+
+def setup(app):
+    app.connect("autoapi-skip-member", _skip_private)
+
 
 # -- Examples ----------------------------------------------------------------
 # The examples live in <repo>/examples, outside the Sphinx source folder. They are

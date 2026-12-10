@@ -48,6 +48,96 @@ class _NewtonJacobian:
 
 
 @dataclass
+class _SteadyProblem:
+    """
+    Scaled steady equations of one solve: unknowns z, residual r(z) [A/m^2].
+
+    The state part of z is the CellState vector divided by y_scale; in "current"
+    mode the last entry is the voltage divided by _VOLTAGE_SCALE, and the last
+    residual is the mean current density minus boundary.j.
+    """
+
+    cell: Cell
+    boundary: BoundaryData
+    mode: str
+    degradation: np.ndarray | None
+    template: CellState
+    y_scale: np.ndarray
+    residual_scale: np.ndarray
+    terms: FrozenTerms
+
+    @property
+    def n_states(self) -> int:
+        return self.y_scale.size
+
+    def unpack(self, z: np.ndarray) -> tuple[CellState, float]:
+        """
+        Cell state and voltage of the scaled unknowns.
+
+        Returns
+        -------
+        tuple[CellState, float]
+            State and voltage [V].
+
+        """
+        state = self.template.from_vector(z[: self.n_states] * self.y_scale)
+        voltage = (
+            z[self.n_states] * _VOLTAGE_SCALE
+            if self.mode == "current"
+            else self.boundary.V
+        )
+        return state, float(voltage)
+
+    def operating_point(self, voltage: float) -> BoundaryData:
+        """
+        Copy of the boundary at the given voltage.
+
+        Returns
+        -------
+        BoundaryData
+            Boundary with V = voltage.
+
+        """
+        operating_point = copy.copy(self.boundary)
+        operating_point.V = voltage
+        return operating_point
+
+    def local_current(self, state: CellState, voltage: float) -> np.ndarray:
+        """
+        Current of each element [A/m^2], at the energy-balance temperature if enabled.
+
+        Returns
+        -------
+        np.ndarray
+            Current density, shaped (n_x,).
+
+        """
+        return self.cell.local_current(
+            state, self.operating_point(voltage), self.degradation, self.terms
+        )
+
+    def residual(self, z: np.ndarray) -> np.ndarray:
+        """
+        Scaled residual of the steady equations [A/m^2].
+
+        Returns
+        -------
+        np.ndarray
+            Residual, shaped like z.
+
+        """
+        state, voltage = self.unpack(z)
+        derivatives = self.cell._voltage_state_derivative(
+            state, self.operating_point(voltage), self.degradation, self.terms
+        )
+        balances = self.residual_scale * derivatives.to_vector()
+        if self.mode == "voltage":
+            return balances
+        mean_current = np.mean(self.local_current(state, voltage))
+        return np.append(balances, mean_current - self.boundary.j)
+
+
+@dataclass
 class SteadyStateResult(NestResult):
     """
     Steady-state solution of the cell.
@@ -145,6 +235,18 @@ class SteadyStateSolver(Solver):
         self._jacobians[key] = jacobian
         return jacobian
 
+    def _problem_jacobian(self, problem: _SteadyProblem, key: tuple) -> _NewtonJacobian:
+        """
+        Newton Jacobian of a solve; subclasses may supply another dr/dz evaluator.
+
+        Returns
+        -------
+        _NewtonJacobian
+            Jacobian kept for key (see _cached_jacobian).
+
+        """
+        return self._cached_jacobian(key)
+
     def solve(
         self,
         cell: Cell,
@@ -203,32 +305,16 @@ class SteadyStateSolver(Solver):
             else initial_state
         )
         y_scale, residual_scale = self._scales(cell, boundary, template)
-        n_states = y_scale.size
-        terms = cell.frozen_terms(T, degradation)
-
-        def unpack(z: np.ndarray) -> tuple[CellState, float]:
-            state = template.from_vector(z[:n_states] * y_scale)
-            voltage = z[n_states] * _VOLTAGE_SCALE if mode == "current" else boundary.V
-            return state, float(voltage)
-
-        def local_current(state: CellState, voltage: float) -> np.ndarray:
-            # Current of each element, at the energy-balance temperature if enabled
-            operating_point = copy.copy(boundary)
-            operating_point.V = voltage
-            return cell.local_current(state, operating_point, degradation, terms)
-
-        def residual(z: np.ndarray) -> np.ndarray:
-            state, voltage = unpack(z)
-            operating_point = copy.copy(boundary)
-            operating_point.V = voltage
-            derivatives = cell._voltage_state_derivative(
-                state, operating_point, degradation, terms
-            )
-            balances = residual_scale * derivatives.to_vector()
-            if mode == "voltage":
-                return balances
-            mean_current = np.mean(local_current(state, voltage))
-            return np.append(balances, mean_current - boundary.j)
+        problem = _SteadyProblem(
+            cell=cell,
+            boundary=boundary,
+            mode=mode,
+            degradation=degradation,
+            template=template,
+            y_scale=y_scale,
+            residual_scale=residual_scale,
+            terms=cell.frozen_terms(T, degradation),
+        )
 
         z = template.to_vector() / y_scale
         # Concentrations must stay positive; potentials (first two fields) and voltage may not
@@ -245,13 +331,17 @@ class SteadyStateSolver(Solver):
 
         # energy_balance adds couplings (each element's temperature depends on the
         # upstream elements), so it must not reuse the isothermal sparsity
-        jacobian = self._cached_jacobian((id(cell), mode, z.size, cell.energy_balance))
-        z, max_residual, iterations = self._newton(residual, z, positive, jacobian)
+        jacobian = self._problem_jacobian(
+            problem, (id(cell), mode, z.size, cell.energy_balance)
+        )
+        z, max_residual, iterations = self._newton(
+            problem.residual, z, positive, jacobian
+        )
 
-        state, voltage = unpack(z)
+        state, voltage = problem.unpack(z)
         return SteadyStateResult(
             voltage=voltage,
-            current_density=local_current(state, voltage),
+            current_density=problem.local_current(state, voltage),
             cell_state=state,
             residual=max_residual,
             iterations=iterations,

@@ -14,6 +14,7 @@ from nest import cell as cell
 from nest import boundary as boundary
 from nest import degradation as degradation
 from nest import circuit as circuit
+from nest import grad as grad
 
 __all__ = [
     "constants",
@@ -25,4 +26,5 @@ __all__ = [
     "boundary",
     "degradation",
     "circuit",
+    "grad",
 ]
