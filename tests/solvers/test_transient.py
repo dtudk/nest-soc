@@ -154,6 +154,24 @@ def test_small_step_matches_dc_impedance(resolved_cell, make_boundary):
     assert dj / dV == pytest.approx(-1 / impedance.real[0], rel=2e-3)
 
 
+def test_frequency_solver_uses_frozen_degradation(make_boundary):
+    cell = make_resolved_cell(with_oxide=True, elements=2)
+    boundary = make_boundary(V=0.7)
+    degradation = cell.initial_degradation()
+    degradation[: cell.elements] = 2e-6
+    solver = ImpendanceSolver()
+
+    fresh = solver.solve(cell, boundary, 1.0)
+    degraded = solver.solve(cell, boundary, 1.0, degradation=degradation)
+    degraded_steady = SteadyStateSolver().solve(
+        cell, boundary, degradation=degradation
+    )
+
+    np.testing.assert_allclose(degraded.current_density, degraded_steady.current_density)
+    assert np.all(degraded.current_density < fresh.current_density)
+    assert degraded.impedance[0].real > fresh.impedance[0].real
+
+
 def test_small_interrupt_matches_impedance_spectrum(resolved_cell, make_boundary):
     """
     The impedance of a small current interrupt to open circuit is the small-signal
