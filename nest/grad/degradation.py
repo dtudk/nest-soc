@@ -3,6 +3,7 @@ Degradation models with analytical gradients.
 """
 
 import warnings
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -19,7 +20,7 @@ PARTIALS = ("m", "T", "P", "j", "V", "n_fuel", "eta_fuel")
 """Variables returned by :meth:`DegradationGradients.material_dt_partials`."""
 
 
-class DegradationGradients:
+class DegradationGradients(degradation.Degradation):
     """
     Shared gradient helpers of the ``nest.grad`` degradation models.
 
@@ -30,6 +31,16 @@ class DegradationGradients:
 
     m_scale = 1.0
     """Typical size of the material variable, used for ODE tolerances."""
+
+    if TYPE_CHECKING:  # every model defines these as differentiable methods
+        @differentiable
+        def material_dt(self, m, state, time, eta_fuel=None, **kwargs): ...
+
+        @differentiable
+        def pol_deg(self, m, **kwargs): ...
+
+        @differentiable
+        def ohm_deg(self, m, **kwargs): ...
 
     def material_dt_partials(
         self, m: float, state: BoundaryData, time: float, eta_fuel=None
@@ -581,7 +592,7 @@ class NickelMigration(DegradationGradients, degradation.NickelMigration):
         self.rate_after_threshold_grad = rate_after_threshold_grad
         self._warned = False
 
-    def rate_partials(self, T: float, j: float, eta: float) -> tuple:
+    def rate_partials(self, T: float, j: float, eta: float | None) -> tuple:
         """
         Derivatives of the active rate w.r.t. temperature, current density and overpotential.
 
@@ -592,17 +603,26 @@ class NickelMigration(DegradationGradients, degradation.NickelMigration):
         j : float
             current density [A/m^2]
         eta : float
-            fuel electrode overpotential [V]
+            fuel electrode overpotential [V]; required
 
         Returns
         -------
         tuple of float
             ``(d/dT, d/dj, d/deta)`` of the rate used by :meth:`material_dt`
+
+        Raises
+        ------
+        ValueError
+            without eta, or past the threshold without rate_after_threshold
         """
+        if eta is None:
+            raise ValueError("NickelMigration needs eta_fuel")
         if self.threshold_reached(T, j, eta):
             rate, rate_grad = self.rate_after_threshold, self.rate_after_threshold_grad
         else:
             rate, rate_grad = self.rate, self.rate_grad
+        if rate is None:
+            raise ValueError("NickelMigration: threshold reached without rate_after_threshold")
         if rate_grad is not None:
             return tuple(float(g) for g in rate_grad(T, j, eta))
         if not self._warned:

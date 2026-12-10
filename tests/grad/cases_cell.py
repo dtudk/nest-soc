@@ -8,6 +8,8 @@ compare the two.
 
 from types import SimpleNamespace
 
+from typing import Any
+
 import numpy as np
 
 from nest import cell as base_cell
@@ -125,7 +127,7 @@ def boundary(V=0.8, j=3000.0):
     )
 
 
-WGS = dict(k=0.0171 * 3e-4, E=103191, nu=np.array([1.0, -1.0, 1.0, -1.0]), index=np.array([0, 1, 2, 3]))
+WGS: dict[str, Any] = dict(k=0.0171 * 3e-4, E=103191, nu=np.array([1.0, -1.0, 1.0, -1.0]), index=np.array([0, 1, 2, 3]))
 
 INSTANCES = {
     layers.Layer: [

@@ -3,6 +3,7 @@ Decorator that attaches analytical gradients to methods.
 """
 
 import functools
+from typing import overload
 
 
 class differentiable:
@@ -60,6 +61,12 @@ class differentiable:
             return gradient
 
         return register
+
+    @overload
+    def __get__(self, obj: None, objtype=None) -> "differentiable": ...
+
+    @overload
+    def __get__(self, obj: object, objtype=None) -> "_BoundDifferentiable": ...
 
     def __get__(self, obj, objtype=None):
         if obj is None:

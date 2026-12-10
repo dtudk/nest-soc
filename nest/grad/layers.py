@@ -127,6 +127,12 @@ class Layer(layers.Layer):
     ``degradation.m0``.
     """
 
+    # The nest.grad components (checked in __init__), for the type checker
+    kinetic: Kinetic
+    conductivity: Conductivity
+    transport: PorousTransport | None
+    degradation: DegradationGradients
+
     def __init__(
         self,
         delta=0.0,

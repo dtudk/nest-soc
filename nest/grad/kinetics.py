@@ -21,6 +21,8 @@ class Kinetic(kinetics.Kinetic):
     shape ``Ps.shape``.
     """
 
+    gas: Mixture
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.gas = Mixture(self.gas.species)
@@ -54,8 +56,8 @@ class Kinetic(kinetics.Kinetic):
         float or numpy.ndarray
             Exchange current density derivative per K.
         """
-        T = np.asarray(T, dtype=float)
-        return as_output(super().j_0(T, Ps) * (self.theta / T + self.E_act / (R * T**2)))
+        T_array = np.asarray(T, dtype=float)
+        return as_output(super().j_0(T, Ps) * (self.theta / T_array + self.E_act / (R * T_array**2)))
 
     @j_0.grad("Ps")
     def _j_0_grad_Ps(self, T, Ps):

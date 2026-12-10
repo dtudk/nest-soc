@@ -110,7 +110,7 @@ def test_analytic_jacobian_is_used_and_options_jac_wins():
     solver = TransientSolver()
     calls = []
     original = solver.rhs_jacobian
-    solver.rhs_jacobian = lambda t, z, **kwargs: calls.append(t) or original(t, z, **kwargs)
+    solver.rhs_jacobian = lambda t, y, **kwargs: calls.append(t) or original(t, y, **kwargs)
     solver.solve(model, point, times)
     assert calls
     calls.clear()

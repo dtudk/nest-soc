@@ -5,6 +5,7 @@ Solvers of the resolved cell model that use its analytical Jacobian.
 import copy
 import warnings
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import scipy.integrate
@@ -14,14 +15,15 @@ import scipy.sparse.linalg
 
 from nest.grad import boundary as grad_boundary
 from nest.solvers import steadystate, time_integrator
+from nest.solvers.jacobian import FiniteDifferenceJacobian
 from nest.solvers.steadystate import _VOLTAGE_SCALE, _SteadyProblem
 
 
-class AnalyticJacobian:
+class AnalyticJacobian(FiniteDifferenceJacobian):
     """
     Jacobian ``dr/dz`` of the scaled steady equations of one solve.
 
-    Called like :class:`nest.solvers.jacobian.FiniteDifferenceJacobian` by the
+    Takes the place of :class:`nest.solvers.jacobian.FiniteDifferenceJacobian` in the
     Newton iteration of :class:`nest.solvers.steadystate.SteadyStateSolver`.
 
     Parameters
@@ -30,16 +32,16 @@ class AnalyticJacobian:
         scaled equations of the solve; its cell is a :class:`nest.grad.cell.Cell`
     """
 
-    last_was_dense = True
-    """Like a dense finite-difference Jacobian: exact, so a failed step is final."""
-
     def __init__(self, problem):
+        super().__init__()
         self.problem = problem
+        # Like a dense finite-difference Jacobian: exact, so a failed step is final
+        self.last_was_dense = True
 
     def reset(self):
         """Nothing to forget (the finite-difference Jacobian drops its sparsity here)."""
 
-    def __call__(self, residual, z, r):
+    def __call__(self, fun, z, f0=None):
         r"""
         Jacobian at the scaled unknowns z.
 
@@ -47,12 +49,12 @@ class AnalyticJacobian:
 
         Parameters
         ----------
-        residual : callable
-            not used
+        fun : callable
+            residual; not used
         z : numpy.ndarray
             scaled unknowns
-        r : numpy.ndarray
-            not used
+        f0 : numpy.ndarray, optional
+            residual at z; not used
 
         Returns
         -------
@@ -657,6 +659,8 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
     .. math:: \frac{d\lambda}{dt} = -J_y^T \lambda, \quad \frac{d\mu}{dt} = -J_\theta^T \lambda
     """
 
+    steady_solver: SteadyStateSolver
+
     def __init__(self, steady_solver=None, method="RK23", rtol=1e-3, atol=1e-6, adjoint_t_min=1e-6):
         super().__init__(
             SteadyStateSolver() if steady_solver is None else steady_solver,
@@ -727,7 +731,7 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
             solve_ivp result
         """
         self._state, self._voltage = None, None
-        settings = {"method": self.method, "rtol": self.rtol, "atol": self.atol}
+        settings: dict[str, Any] = {"method": self.method, "rtol": self.rtol, "atol": self.atol}
         settings.update(options or {})
         events = settings.pop("events", None)
         sol = scipy.integrate.solve_ivp(

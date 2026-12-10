@@ -204,7 +204,7 @@ def _diffusion_flux_partials(transport, temperature, gas, concentrations, concen
     }
 
 
-class FluxGradients:
+class FluxGradients(transports.PorousTransport):
     """
     Gradients of the resolved-model ``flux`` of a transport model.
 

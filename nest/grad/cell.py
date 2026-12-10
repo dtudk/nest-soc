@@ -134,9 +134,14 @@ class Cell(cell.Cell):
 
     Notes
     -----
-    The Jacobians cover the isothermal model; the energy balance raises
-    :class:`NotImplementedError`.
+    The Jacobians cover the isothermal model and the energy balance.
     """
+
+    # nest.grad layers (checked in __init__), for the type checker
+    electrode_fuel: Layer
+    electrode_air: Layer
+    electrolyte: tuple[Layer, ...]
+    fuel_support: Layer | None
 
     def __init__(
         self,
@@ -279,7 +284,7 @@ class Cell(cell.Cell):
             "resistance": resistance, "conductance": conductance, "current": current,
             "charge_f": charge_f, "charge_a": charge_a,
         }
-        if self.has_support:
+        if support is not None and self.has_support:
             lin["gas_s"] = support.gas_balance_jacobian(c_ps, T, gas_f, channel_concentrations=seen_f)
             lin["gas_f"] = fuel.gas_balance_jacobian(c_pf, T, gas_f)
             lin["interface"] = interface_flux_jacobian(support, fuel, c_ps, c_pf, T, gas_f)
