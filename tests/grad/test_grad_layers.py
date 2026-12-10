@@ -16,8 +16,15 @@ from nest.grad import kinetics, layers, properties, transports
 
 species = properties.BasicSpecies
 AIR = dict(
-    gas=properties.Mixture((species.O2, species.N2)), nu=[-0.5, 0], n_e=2,
-    alpha=0.65, beta=0.35, theta=1, E_act=1.496e5, p=[0.22, 0], gamma=10.0,
+    gas=properties.Mixture((species.O2, species.N2)),
+    nu=[-0.5, 0],
+    n_e=2,
+    alpha=0.65,
+    beta=0.35,
+    theta=1,
+    E_act=1.496e5,
+    p=[0.22, 0],
+    gamma=10.0,
 )
 
 
@@ -41,34 +48,44 @@ def test_zero_pressure_of_inactive_species(cls):
     Ps_1d = np.array([2.1e4, 0.0])
     grad = kinetic.j_0.grad_Ps(T, Ps_1d)
     assert np.all(np.isfinite(grad))
-    np.testing.assert_allclose(grad, _numerical(lambda Ps: kinetic.j_0(T, Ps), Ps_1d), rtol=1e-6)
+    np.testing.assert_allclose(
+        grad, _numerical(lambda Ps: kinetic.j_0(T, Ps), Ps_1d), rtol=1e-6
+    )
 
     Ps_2d = np.array([[2.1e4, 3.0e4], [0.0, 7.0e4]])  # 2 locations
     for method in (kinetic.j_0, kinetic.V_nernst_half):
         grad = method.grad_Ps(T, Ps_2d)
         assert np.all(np.isfinite(grad))
         full = _numerical(lambda Ps: method(T, Ps), Ps_2d)  # (2,) + (2, 2)
-        np.testing.assert_allclose(grad, np.einsum("lsl->sl", full), rtol=1e-6, atol=1e-30)
+        np.testing.assert_allclose(
+            grad, np.einsum("lsl->sl", full), rtol=1e-6, atol=1e-30
+        )
     np.testing.assert_array_equal(kinetic.V_nernst_half.grad_Ps(T, Ps_2d)[1], 0.0)
 
 
 def test_oxygen_only_gas_ignores_nitrogen():
     # O2-only kinetics with (O2, N2) pressures: V_nernst_half does not depend on N2.
-    kinetic = kinetics.Kinetic(**{**AIR, "gas": properties.Mixture((species.O2,)), "nu": [-0.5], "p": [0.22]})
+    kinetic = kinetics.Kinetic(
+        **{**AIR, "gas": properties.Mixture((species.O2,)), "nu": [-0.5], "p": [0.22]}
+    )
     grad_1d = kinetic.V_nernst_half.grad_Ps(950.0, np.array([2.1e4, 7.9e4]))
     assert grad_1d[1] == 0.0
-    grad_2d = kinetic.V_nernst_half.grad_Ps(950.0, np.array([[2.1e4, 3e4], [7.9e4, 7e4]]))
+    grad_2d = kinetic.V_nernst_half.grad_Ps(
+        950.0, np.array([[2.1e4, 3e4], [7.9e4, 7e4]])
+    )
     np.testing.assert_array_equal(grad_2d[1], 0.0)
 
 
-@pytest.mark.parametrize(
-    "kwargs", [dict(sigma0=3.34e4, E_act=8.6e4, theta=-1), dict()]
-)
+@pytest.mark.parametrize("kwargs", [dict(sigma0=3.34e4, E_act=8.6e4, theta=-1), dict()])
 def test_conductivity_matches_base(kwargs):
     T = np.array([700.0, 1000.0])
     conductivity = layers.Conductivity(**kwargs)
-    np.testing.assert_array_equal(conductivity.sigma(T), base_layers.Conductivity(**kwargs).sigma(T))
-    np.testing.assert_array_equal(conductivity.resistivity(T), 1 / conductivity.sigma(T))
+    np.testing.assert_array_equal(
+        conductivity.sigma(T), base_layers.Conductivity(**kwargs).sigma(T)
+    )
+    np.testing.assert_array_equal(
+        conductivity.resistivity(T), 1 / conductivity.sigma(T)
+    )
     assert np.all(np.isfinite(conductivity.resistivity.grad_T(T)))
 
 
@@ -84,12 +101,15 @@ def test_infinite_conductivity_is_constant():
 
 @pytest.mark.parametrize("gas_species", [("H2", "H2O"), ("O2",)])
 def test_binary_fick_matches_base(gas_species):
-    gas = base_properties.Mixture(tuple(getattr(base_properties.BasicSpecies, s) for s in gas_species))
+    gas = base_properties.Mixture(
+        tuple(getattr(base_properties.BasicSpecies, s) for s in gas_species)
+    )
     P = np.array([4.0e4, 6.0e4])
     J = np.array([-0.02, 0.02])[: len(gas_species)]
     args = (J, 950.0, P, gas, 1e-3)
     np.testing.assert_array_equal(
-        transports.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args), base_transports.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args)
+        transports.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args),
+        base_transports.BinaryFick(1e-6, 0.3, 3.0).dP_dl(*args),
     )
 
 
@@ -110,5 +130,7 @@ def test_stefan_maxwell_exact_solution_matches_base(gas_species, J, P):
         pure = transport._pure(J, 950.0, P, gas, 1e-3)
         exact = P + pure["g"] * pure["w"]
     else:
-        exact = scipy.linalg.expm(transport._exponential(J, 950.0, P, gas, 1e-3)["K"]) @ P
+        exact = (
+            scipy.linalg.expm(transport._exponential(J, 950.0, P, gas, 1e-3)["K"]) @ P
+        )
     np.testing.assert_allclose(exact, base, rtol=1e-6)

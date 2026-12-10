@@ -23,8 +23,16 @@ C = np.stack(
         np.full((2, 4), 1.5),
     ]
 )
-GRAD_C = np.stack([-400.0 * np.ones((2, 4)), 300.0 * np.ones((2, 4)), np.linspace(-50, 50, 8).reshape(2, 4)])
-T = np.array([900.0, 950.0, 1000.0, 1050.0])  # one per element (last axis), as in the cell
+GRAD_C = np.stack(
+    [
+        -400.0 * np.ones((2, 4)),
+        300.0 * np.ones((2, 4)),
+        np.linspace(-50, 50, 8).reshape(2, 4),
+    ]
+)
+T = np.array(
+    [900.0, 950.0, 1000.0, 1050.0]
+)  # one per element (last axis), as in the cell
 
 
 def _central(f, x, h):
@@ -43,13 +51,21 @@ def test_three_species_partials(cls):
             h[k] = 1e-6 * np.maximum(np.abs(x[k]), 1.0)
 
             def flux(x_new, name=name):
-                args = {"concentrations": C, "concentration_gradient": GRAD_C, name: x_new}
+                args = {
+                    "concentrations": C,
+                    "concentration_gradient": GRAD_C,
+                    name: x_new,
+                }
                 return model.flux(T, GAS_3, **args)
 
             numerical = _central(flux, x, h) / h[k]
-            np.testing.assert_allclose(blocks[name][:, k], numerical, rtol=1e-6, atol=1e-12)
+            np.testing.assert_allclose(
+                blocks[name][:, k], numerical, rtol=1e-6, atol=1e-12
+            )
     h = 1e-3
-    numerical = (model.flux(T + h, GAS_3, C, GRAD_C) - model.flux(T - h, GAS_3, C, GRAD_C)) / (2 * h)
+    numerical = (
+        model.flux(T + h, GAS_3, C, GRAD_C) - model.flux(T - h, GAS_3, C, GRAD_C)
+    ) / (2 * h)
     np.testing.assert_allclose(blocks["temperature"], numerical, rtol=1e-6, atol=1e-14)
 
 
@@ -64,7 +80,8 @@ def test_three_species_partials(cls):
 def test_flux_matches_base(cls, base):
     gas = properties.Mixture((species.H2, species.H2O))
     np.testing.assert_array_equal(
-        cls(**POROUS).flux(T, gas, C[:2], GRAD_C[:2]), base(**POROUS).flux(T, gas, C[:2], GRAD_C[:2])
+        cls(**POROUS).flux(T, gas, C[:2], GRAD_C[:2]),
+        base(**POROUS).flux(T, gas, C[:2], GRAD_C[:2]),
     )
 
 
@@ -73,9 +90,14 @@ def test_binary_fick_broadcast_temperature():
     model = transports.BinaryFick(**POROUS)
     dT = model.flux_partials(T, gas, C[:2], GRAD_C[:2])["temperature"]
     h = 1e-3
-    numerical = (model.flux(T + h, gas, C[:2], GRAD_C[:2]) - model.flux(T - h, gas, C[:2], GRAD_C[:2])) / (2 * h)
+    numerical = (
+        model.flux(T + h, gas, C[:2], GRAD_C[:2])
+        - model.flux(T - h, gas, C[:2], GRAD_C[:2])
+    ) / (2 * h)
     np.testing.assert_allclose(dT, numerical, rtol=1e-6)
 
 
 def test_no_transport_loss_has_no_flux_gradients():
-    assert not isinstance(transports.NoTransportLoss(**POROUS), transports.FluxGradients)
+    assert not isinstance(
+        transports.NoTransportLoss(**POROUS), transports.FluxGradients
+    )

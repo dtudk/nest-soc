@@ -27,7 +27,9 @@ CHROMIUM = dict(x_H2O=0.01, j0=4.27254e7, E_act=1.45 / 8.617333262e-5 * 8.314510
 
 
 def _electrolyte(with_oxide=False):
-    electrolyte = [layers.Layer(delta=10e-6, conductivity=layers.Conductivity(sigma0=2.0, theta=0))]
+    electrolyte = [
+        layers.Layer(delta=10e-6, conductivity=layers.Conductivity(sigma0=2.0, theta=0))
+    ]
     if with_oxide:
         electrolyte.append(
             layers.Layer(
@@ -49,7 +51,12 @@ SUPPORTS = {
 
 
 def resolved_cell(
-    sigma=3.0, transport="DustyGas", with_oxide=False, elements=4, support=None, degradation_fuel=None,
+    sigma=3.0,
+    transport="DustyGas",
+    with_oxide=False,
+    elements=4,
+    support=None,
+    degradation_fuel=None,
     degradation_air=None,
 ):
     # TPB kinetics, finite ionic conductivity (sigma = inf: one potential node)
@@ -58,23 +65,34 @@ def resolved_cell(
         extra = {} if model is None else {"degradation": model}
         return layers.Layer(
             **extra,
-            delta=20e-6, elements=2,
+            delta=20e-6,
+            elements=2,
             transport=getattr(transports, transport)(dp=600e-9, epsilon=0.35, tau=2.0),
             kinetic=kinetics.ButlerVolmer(
-                gas=gas, nu=np.array(nu), n_e=n_e, alpha=0.5, beta=0.5, theta=0,
+                gas=gas,
+                nu=np.array(nu),
+                n_e=n_e,
+                alpha=0.5,
+                beta=0.5,
+                theta=0,
                 exchange_current_prefactor=1e-2,
             ),
             conductivity=layers.Conductivity(sigma0=sigma, theta=0),
-            tpb_density=1e8, capacitance_volumetric=1e6,
+            tpb_density=1e8,
+            capacitance_volumetric=1e6,
         )
 
     return cell.Cell(
-        area=AREA, elements=elements,
-        electrode_fuel=electrode(FUEL, [-1, 1], 2, degradation_fuel), electrolyte=_electrolyte(with_oxide),
-        electrode_air=electrode(AIR, [-1, 0], 4, degradation_air), fuel_channel=CHANNEL, air_channel=CHANNEL,
-        fuel_support=None if support is None else layers.Layer(
-            delta=200e-6, elements=2, transport=SUPPORTS[support]()
-        ),
+        area=AREA,
+        elements=elements,
+        electrode_fuel=electrode(FUEL, [-1, 1], 2, degradation_fuel),
+        electrolyte=_electrolyte(with_oxide),
+        electrode_air=electrode(AIR, [-1, 0], 4, degradation_air),
+        fuel_channel=CHANNEL,
+        air_channel=CHANNEL,
+        fuel_support=None
+        if support is None
+        else layers.Layer(delta=200e-6, elements=2, transport=SUPPORTS[support]()),
     )
 
 
@@ -82,7 +100,8 @@ def degraded_cell(support=None):
     # pol_deg on both electrodes, ohm_deg in the electrolyte. (NickelAgglomeration gives
     # an exchange-current factor of ~1e11, which leaves central differences no digits.)
     return resolved_cell(
-        with_oxide=True, support=support,
+        with_oxide=True,
+        support=support,
         degradation_fuel=degradation.ChromiumPoison(**CHROMIUM),
         degradation_air=degradation.ChromiumPoison(**CHROMIUM),
     )
@@ -93,17 +112,28 @@ def lumped_style_cell():
 
     def electrode(gas, nu, n_e):
         return layers.Layer(
-            delta=20e-6, elements=2,
+            delta=20e-6,
+            elements=2,
             transport=transports.BinaryFick(dp=600e-9, epsilon=0.35, tau=2.0),
             kinetic=kinetics.ButlerVolmer(
-                gas=gas, nu=np.array(nu), n_e=n_e, alpha=0.5, beta=0.5, theta=0, gamma=2e3
+                gas=gas,
+                nu=np.array(nu),
+                n_e=n_e,
+                alpha=0.5,
+                beta=0.5,
+                theta=0,
+                gamma=2e3,
             ),
         )
 
     return cell.Cell(
-        area=AREA, elements=4, electrode_fuel=electrode(FUEL, [-1, 1], 2),
-        electrolyte=_electrolyte(), electrode_air=electrode(AIR, [-1, 0], 4),
-        fuel_channel=CHANNEL, air_channel=CHANNEL,
+        area=AREA,
+        elements=4,
+        electrode_fuel=electrode(FUEL, [-1, 1], 2),
+        electrolyte=_electrolyte(),
+        electrode_air=electrode(AIR, [-1, 0], 4),
+        fuel_channel=CHANNEL,
+        air_channel=CHANNEL,
     )
 
 
@@ -130,7 +160,9 @@ CELLS = {
     "support_fick": lambda: resolved_cell(support="fick"),
     "degraded_support": lambda: degraded_cell(support="coarse"),
     "energy": lambda: _with_energy_balance(resolved_cell()),
-    "energy_degraded_support": lambda: _with_energy_balance(degraded_cell(support="coarse")),
+    "energy_degraded_support": lambda: _with_energy_balance(
+        degraded_cell(support="coarse")
+    ),
     "energy_lumped_style": lambda: _with_energy_balance(lumped_style_cell()),
 }
 
@@ -162,8 +194,13 @@ def _problem(model, mode, degradation_y=None):
         template, point.V = result.cell_state, result.voltage
     y_scale, residual_scale = solver._scales(model, point, template)
     problem = _SteadyProblem(
-        cell=model, boundary=point, mode=mode, degradation=degradation_y, template=template,
-        y_scale=y_scale, residual_scale=residual_scale,
+        cell=model,
+        boundary=point,
+        mode=mode,
+        degradation=degradation_y,
+        template=template,
+        y_scale=y_scale,
+        residual_scale=residual_scale,
         terms=model.frozen_terms(float(point.T), degradation_y),
     )
     z = template.to_vector() / y_scale
@@ -171,7 +208,9 @@ def _problem(model, mode, degradation_y=None):
         z = np.append(z, point.V / _VOLTAGE_SCALE)
     # away from the starting guess, so no term is at a special value
     rng = np.random.default_rng(1)
-    z = z * (1 + (0.002 if model.energy_balance else 0.02) * rng.standard_normal(z.size))
+    z = z * (
+        1 + (0.002 if model.energy_balance else 0.02) * rng.standard_normal(z.size)
+    )
     return problem, z
 
 
@@ -199,13 +238,19 @@ def test_jacobian_matches_finite_differences(name, mode):
 
 
 @pytest.mark.parametrize("mode", ["voltage", "current"])
-@pytest.mark.parametrize("name", ["resolved", "lumped_style", "support_coarse", "energy"])
+@pytest.mark.parametrize(
+    "name", ["resolved", "lumped_style", "support_coarse", "energy"]
+)
 def test_steady_solve_matches_finite_difference_solve(name, mode):
     point = boundary_for(CELLS[name](), V=0.8, j=2000.0)
     analytic = SteadyStateSolver(tol=1e-9).solve(CELLS[name](), point, mode)
-    numerical = SteadyStateSolver(tol=1e-9, jacobian="finite_difference").solve(CELLS[name](), point, mode)
+    numerical = SteadyStateSolver(tol=1e-9, jacobian="finite_difference").solve(
+        CELLS[name](), point, mode
+    )
     np.testing.assert_allclose(analytic.voltage, numerical.voltage, rtol=1e-8)
-    np.testing.assert_allclose(analytic.current_density, numerical.current_density, rtol=1e-6)
+    np.testing.assert_allclose(
+        analytic.current_density, numerical.current_density, rtol=1e-6
+    )
     # both may stop at the roundoff floor (Newton step below xtol) just above tol
     assert analytic.residual <= max(10 * numerical.residual, 1e-6)
 
@@ -216,7 +261,9 @@ PARAMETER_T = 1050.0
 
 def _state(model, point, y):
     # Starting state of the solver, moved a little away from it
-    template = SteadyStateSolver().initial_state(model, point, current_density=float(point.j))
+    template = SteadyStateSolver().initial_state(
+        model, point, current_density=float(point.j)
+    )
     vector = template.to_vector()
     rng = np.random.default_rng(3)
     return template.from_vector(vector * (1 + 0.02 * rng.standard_normal(vector.size)))
@@ -230,8 +277,14 @@ def _f_and_j(model, state, point, y):
 def _check_columns(analytic, function, x0, steps):
     # Central differences of function along each entry of x0, row-relative error
     numerical = np.stack(
-        [(function(x0 + np.eye(x0.size)[k] * h) - function(x0 - np.eye(x0.size)[k] * h)) / (2 * h)
-         for k, h in enumerate(steps)],
+        [
+            (
+                function(x0 + np.eye(x0.size)[k] * h)
+                - function(x0 - np.eye(x0.size)[k] * h)
+            )
+            / (2 * h)
+            for k, h in enumerate(steps)
+        ],
         axis=1,
     )
     row_scale = np.maximum(np.max(np.abs(numerical), axis=1, keepdims=True), 1e-300)
@@ -241,26 +294,51 @@ def _check_columns(analytic, function, x0, steps):
     return np.max(error)
 
 
-@pytest.mark.parametrize("name", ["resolved", "infinite_sigma", "lumped_style", "support_coarse", "degraded_support", "energy", "energy_degraded_support"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "resolved",
+        "infinite_sigma",
+        "lumped_style",
+        "support_coarse",
+        "degraded_support",
+        "energy",
+        "energy_degraded_support",
+    ],
+)
 def test_boundary_jacobian_matches_finite_differences(name):
     model = CELLS[name]()
     y = _degradation(model)
     point = boundary_for(model, T=PARAMETER_T)
     state = _state(model, point, y)
     partials = model.boundary_jacobian(state, point, y)
-    for attribute in ("V", "n_fuel", "n_air", "T", "P", "fuel_pressure", "air_pressure"):
+    for attribute in (
+        "V",
+        "n_fuel",
+        "n_air",
+        "T",
+        "P",
+        "fuel_pressure",
+        "air_pressure",
+    ):
         d_f, d_j = partials[attribute]
         x0 = np.atleast_1d(np.asarray(getattr(point, attribute), dtype=float))
 
-        def perturbed(x, attribute=attribute, scalar=np.ndim(getattr(point, attribute)) == 0):
+        def perturbed(
+            x, attribute=attribute, scalar=np.ndim(getattr(point, attribute)) == 0
+        ):
             moved = copy.copy(point)
             setattr(moved, attribute, float(x[0]) if scalar else x)
             return _f_and_j(model, state, moved, y)
 
-        relative = 1e-4 if attribute.startswith("n_") else 1e-5  # flows: cancellation at smaller steps
+        relative = (
+            1e-4 if attribute.startswith("n_") else 1e-5
+        )  # flows: cancellation at smaller steps
         steps = relative * np.maximum(np.abs(x0), 1e-3 if attribute == "V" else 1e-12)
         error = _check_columns(np.vstack((d_f, d_j)), perturbed, x0, steps)
-        assert error < (1e-4 if attribute.startswith("n_") else 1e-5), f"{attribute}: max row-relative error {error:.2e}"
+        assert error < (1e-4 if attribute.startswith("n_") else 1e-5), (
+            f"{attribute}: max row-relative error {error:.2e}"
+        )
 
 
 @pytest.mark.parametrize("energy_balance", [False, True])
@@ -272,21 +350,32 @@ def test_degradation_jacobian_matches_finite_differences(support, energy_balance
     point = boundary_for(model)
     state = _state(model, point, y)
     d_f, d_j = model.degradation_jacobian(state, point, y)
-    steps = 1e-4 * np.maximum(np.abs(y), 1e-9)  # smaller steps on the oxide thickness reach roundoff
-    error = _check_columns(np.vstack((d_f, d_j)), lambda m: _f_and_j(model, state, point, m), y, steps)
+    steps = 1e-4 * np.maximum(
+        np.abs(y), 1e-9
+    )  # smaller steps on the oxide thickness reach roundoff
+    error = _check_columns(
+        np.vstack((d_f, d_j)), lambda m: _f_and_j(model, state, point, m), y, steps
+    )
     assert error < 1e-5, f"max row-relative error {error:.2e}"
     assert not np.any(d_f[:, -1]) and not np.any(d_j[:, -1])  # integrated power
 
 
 NI_AGGLOMERATION = dict(
-    psi_ed=0.4, psi_el=0.6, r0_ed=250e-9, r0_el=350e-9, epsilon=0.3, alpha=3.04e8, r_ed_max=500e-9,
+    psi_ed=0.4,
+    psi_el=0.6,
+    r0_ed=250e-9,
+    r0_el=350e-9,
+    epsilon=0.3,
+    alpha=3.04e8,
+    r_ed_max=500e-9,
 )
 
 
 def aged_cell(support=None):
     # Every rate model kind: Ni agglomeration (gas, P), Cr poisoning (V), oxidation (eta_fuel, T)
     return resolved_cell(
-        with_oxide=True, support=support,
+        with_oxide=True,
+        support=support,
         degradation_fuel=degradation.NickelAgglomeration(**NI_AGGLOMERATION),
         degradation_air=degradation.ChromiumPoison(**CHROMIUM),
     )
@@ -297,9 +386,9 @@ def aged_variables(model):
     n_x = model.elements
     y = model.initial_degradation()
     rng = np.random.default_rng(4)
-    y[0: 2 * n_x: 2] = 0.3 * (1 + 0.05 * rng.random(n_x))
-    y[1: 2 * n_x: 2] = 0.9 * (1 + 0.05 * rng.random(n_x))
-    y[2 * n_x: 3 * n_x] = 4e-12 * (1 + 0.2 * rng.random(n_x))
+    y[0 : 2 * n_x : 2] = 0.3 * (1 + 0.05 * rng.random(n_x))
+    y[1 : 2 * n_x : 2] = 0.9 * (1 + 0.05 * rng.random(n_x))
+    y[2 * n_x : 3 * n_x] = 4e-12 * (1 + 0.2 * rng.random(n_x))
     y[-1] = 12.0
     return y
 
@@ -323,14 +412,26 @@ def test_degradation_rate_jacobian_matches_finite_differences(support, energy_ba
         return model.degradation_rate(s, moved, y if m is None else m, 100.0)
 
     x = state.to_vector()
-    error = _check_columns(partials["state"], lambda v: rate(state_vector=v), x, 1e-6 * np.maximum(np.abs(x), 1e-3))
+    error = _check_columns(
+        partials["state"],
+        lambda v: rate(state_vector=v),
+        x,
+        1e-6 * np.maximum(np.abs(x), 1e-3),
+    )
     assert error < 1e-5, f"state: {error:.2e}"
     error = _check_columns(partials["y"], lambda m: rate(m=m), y, 1e-5 * np.abs(y))
     assert error < 1e-5, f"y: {error:.2e}"
-    for name, value, step in (("voltage", point.V, 1e-6), ("T", point.T, 1e-3), ("P", point.P, 1.0)):
+    for name, value, step in (
+        ("voltage", point.V, 1e-6),
+        ("T", point.T, 1e-3),
+        ("P", point.P, 1.0),
+    ):
         key = {"voltage": "V"}.get(name, name)
         error = _check_columns(
-            partials[name][:, None], lambda v, key=key: rate(**{key: float(v[0])}), np.array([value]), [step]
+            partials[name][:, None],
+            lambda v, key=key: rate(**{key: float(v[0])}),
+            np.array([value]),
+            [step],
         )
         assert error < 1e-5, f"{name}: {error:.2e}"
 
@@ -355,9 +456,13 @@ def test_unsupported_cell_falls_back_with_warning():
 
     grad_model = resolved_cell()
     model = BaseCell(
-        area=AREA, elements=grad_model.elements, electrode_fuel=grad_model.electrode_fuel,
-        electrolyte=grad_model.electrolyte, electrode_air=grad_model.electrode_air,
-        fuel_channel=CHANNEL, air_channel=CHANNEL,
+        area=AREA,
+        elements=grad_model.elements,
+        electrode_fuel=grad_model.electrode_fuel,
+        electrolyte=grad_model.electrolyte,
+        electrode_air=grad_model.electrode_air,
+        fuel_channel=CHANNEL,
+        air_channel=CHANNEL,
     )
     solver = SteadyStateSolver()
     with pytest.warns(UserWarning, match="analytic Jacobian not available"):

@@ -153,8 +153,14 @@ class Layer(layers.Layer):
             _require(transport, PorousTransport, "transport")
         _require(degradation, DegradationGradients, "degradation")
         super().__init__(
-            delta, kinetic, conductivity, transport, degradation, elements,
-            tpb_density, capacitance_volumetric,
+            delta,
+            kinetic,
+            conductivity,
+            transport,
+            degradation,
+            elements,
+            tpb_density,
+            capacitance_volumetric,
         )
 
     def _material(self, m):
@@ -258,7 +264,9 @@ class Layer(layers.Layer):
         if not self.degradation.ohm_active:
             return as_output(np.zeros(np.shape(j)))
         dh = self.degradation.ohm_deg.grad_m(self._material(ohm_deg))
-        return as_output(np.asarray(j, dtype=float) * dh * self.conductivity.resistivity(T))
+        return as_output(
+            np.asarray(j, dtype=float) * dh * self.conductivity.resistivity(T)
+        )
 
     def _ohm_deg_terms(self, ohm_deg):
         """
@@ -279,7 +287,10 @@ class Layer(layers.Layer):
         if not self.degradation.ohm_active:
             return np.zeros(m.shape), np.zeros(m.shape)
         values = [
-            (self.degradation.ohm_deg(float(v)), self.degradation.ohm_deg.grad_m(float(v)))
+            (
+                self.degradation.ohm_deg(float(v)),
+                self.degradation.ohm_deg.grad_m(float(v)),
+            )
             for v in m.ravel()
         ]
         extra, slope = (np.reshape([v[k] for v in values], m.shape) for k in (0, 1))
@@ -511,7 +522,9 @@ class Layer(layers.Layer):
         numpy.ndarray
             pressure derivative [Pa m^2/A], shape ``Ps.shape``
         """
-        dP_dJ = np.asarray(self._ps_transport().dP_dl.grad_mol_flux(*self._transport_args(j, T, Ps)))
+        dP_dJ = np.asarray(
+            self._ps_transport().dP_dl.grad_mol_flux(*self._transport_args(j, T, Ps))
+        )
         dJ_dj = np.atleast_1d(self.kinetic.mol_flux.grad_j(j))
         return as_output(dP_dJ.reshape(np.shape(Ps) + dJ_dj.shape) @ dJ_dj)
 
@@ -525,7 +538,9 @@ class Layer(layers.Layer):
         numpy.ndarray
             pressure derivative [Pa/K], shape ``Ps.shape``
         """
-        return as_output(self._ps_transport().dP_dl.grad_T(*self._transport_args(j, T, Ps)))
+        return as_output(
+            self._ps_transport().dP_dl.grad_T(*self._transport_args(j, T, Ps))
+        )
 
     @Ps_star.grad("Ps")
     def _Ps_star_grad_Ps(self, j, T, Ps):
@@ -537,7 +552,9 @@ class Layer(layers.Layer):
         numpy.ndarray
             Jacobian [-] of shape ``Ps.shape + Ps.shape``
         """
-        return as_output(self._ps_transport().dP_dl.grad_P(*self._transport_args(j, T, Ps)))
+        return as_output(
+            self._ps_transport().dP_dl.grad_P(*self._transport_args(j, T, Ps))
+        )
 
     def _V_partials(self, j, T, Ps=np.array([0]), pol_deg=None, ohm_deg=None):
         """
@@ -634,7 +651,9 @@ class Layer(layers.Layer):
         return as_output(self._act_partials(j, T, Ps, pol_deg)["Ps"])
 
     @V.grad("pol_deg")
-    def _V_grad_pol_deg(self, j, T, Ps=np.array([0]), pol_deg=None, ohm_deg=None, **kwargs):
+    def _V_grad_pol_deg(
+        self, j, T, Ps=np.array([0]), pol_deg=None, ohm_deg=None, **kwargs
+    ):
         r"""
         :math:`\nabla_{\pi}` :meth:`~nest.grad.layers.Layer.V`
 
@@ -646,7 +665,9 @@ class Layer(layers.Layer):
         return as_output(self._act_partials(j, T, Ps, pol_deg)["pol_deg"])
 
     @V.grad("ohm_deg")
-    def _V_grad_ohm_deg(self, j, T, Ps=np.array([0]), pol_deg=None, ohm_deg=None, **kwargs):
+    def _V_grad_ohm_deg(
+        self, j, T, Ps=np.array([0]), pol_deg=None, ohm_deg=None, **kwargs
+    ):
         r"""
         :math:`\nabla_{\omega}` :meth:`~nest.grad.layers.Layer.V`
 
@@ -657,7 +678,9 @@ class Layer(layers.Layer):
         """
         return self.V_ohm.grad_ohm_deg(j, T, ohm_deg)
 
-    def _reaction_terms(self, potential, concentrations, T, sign, pol_deg=None, pol_factor=None):
+    def _reaction_terms(
+        self, potential, concentrations, T, sign, pol_deg=None, pol_factor=None
+    ):
         """
         Reaction current at the gas nodes and its derivatives, as in :meth:`charge_balance`.
 
@@ -688,14 +711,20 @@ class Layer(layers.Layer):
         weights = layers._vertex_weights(n_nodes, n_z)
         pressures = R * T * concentrations
         kinetic = self.kinetic
-        overpotential = np.tensordot(weights, potential, 1) - sign * kinetic.V_nernst_half(T, pressures)
+        overpotential = np.tensordot(
+            weights, potential, 1
+        ) - sign * kinetic.V_nernst_half(T, pressures)
         if pol_factor is None:
             pol_factor = self.pol_factor(pol_deg)
         factor = 1.0 if pol_factor is None else np.asarray(pol_factor, dtype=float)
         j0_bol = np.asarray(kinetic.j_0(T, pressures))
         j0 = j0_bol * factor
         tpb_based = getattr(kinetic, "exchange_current_prefactor", None) is not None
-        scale = self.tpb_density if (tpb_based and self.tpb_density is not None) else 1 / self.delta
+        scale = (
+            self.tpb_density
+            if (tpb_based and self.tpb_density is not None)
+            else 1 / self.delta
+        )
         di_deta = scale * np.asarray(kinetic.j.grad_V(overpotential, T, j0))
         di_dj0 = scale * np.asarray(kinetic.j.grad_j0(overpotential, T, j0))
         dVn_dP = np.asarray(kinetic.V_nernst_half.grad_Ps(T, pressures))
@@ -749,10 +778,14 @@ class Layer(layers.Layer):
             ``"source_pol_factor"`` (S, Z, n_x): derivatives w.r.t. a scalar temperature
             and the exchange-current factor of each element, at fixed currents
         """
-        capacitance = 1.0 if self.capacitance_volumetric is None else self.capacitance_volumetric
+        capacitance = (
+            1.0 if self.capacitance_volumetric is None else self.capacitance_volumetric
+        )
         n_nodes, n_x = potential.shape
         n_species, n_z = concentrations.shape[:2]
-        terms = self._reaction_terms(potential, concentrations, T, sign, pol_deg, pol_factor)
+        terms = self._reaction_terms(
+            potential, concentrations, T, sign, pol_deg, pol_factor
+        )
         weights, di_deta, di_dc = terms["weights"], terms["di_deta"], terms["di_dc"]
         di_dT, di_dpf = terms["di_dT"], terms["di_dpf"]
 
@@ -763,13 +796,19 @@ class Layer(layers.Layer):
         denominator = (volume * capacitance)[:, None]  # (P, 1)
 
         cell_width = self.delta / n_z
-        d_rate_d_potential = -np.einsum("zp,zq,zx->pqx", weights, weights, di_deta) * cell_width
+        d_rate_d_potential = (
+            -np.einsum("zp,zq,zx->pqx", weights, weights, di_deta) * cell_width
+        )
         d_rate_d_T = -np.einsum("zp,zx->px", weights, di_dT) * cell_width
         d_rate_d_pf = -np.einsum("zp,zx->px", weights, di_dpf) * cell_width
         if n_nodes > 1:
             conductance = np.broadcast_to(self.conductivity.sigma(T), (n_x,)) / spacing
-            d_conductance = np.broadcast_to(self.conductivity.sigma.grad_T(T), (n_x,)) / spacing
-            for k in range(1, n_nodes):  # ionic current on the face between nodes k-1 and k
+            d_conductance = (
+                np.broadcast_to(self.conductivity.sigma.grad_T(T), (n_x,)) / spacing
+            )
+            for k in range(
+                1, n_nodes
+            ):  # ionic current on the face between nodes k-1 and k
                 d_rate_d_potential[k - 1, k] += conductance
                 d_rate_d_potential[k - 1, k - 1] -= conductance
                 d_rate_d_potential[k, k] -= conductance
@@ -781,20 +820,26 @@ class Layer(layers.Layer):
         d_rate_d_T /= denominator
         d_rate_d_pf /= denominator
         d_rate_d_concentrations = (
-            -np.einsum("zp,szx->pszx", weights, di_dc) * cell_width / denominator[:, None, None]
+            -np.einsum("zp,szx->pszx", weights, di_dc)
+            * cell_width
+            / denominator[:, None, None]
         )
         d_start = np.zeros((n_nodes, n_x))
         d_end = np.zeros((n_nodes, n_x))
         d_start[0] = -1 / denominator[0]
         d_end[-1] = 1 / denominator[-1]
 
-        mol_per_charge = np.asarray(self.kinetic.nu, dtype=float) / (self.kinetic.n_e * F)
+        mol_per_charge = np.asarray(self.kinetic.nu, dtype=float) / (
+            self.kinetic.n_e * F
+        )
         return {
             "potential": d_rate_d_potential,
             "concentrations": d_rate_d_concentrations,
             "start_current": d_start,
             "end_current": d_end,
-            "source_potential": np.einsum("s,zx,zp->szpx", mol_per_charge, di_deta, weights),
+            "source_potential": np.einsum(
+                "s,zx,zp->szpx", mol_per_charge, di_deta, weights
+            ),
             "source_concentrations": np.einsum("s,tzx->sztx", mol_per_charge, di_dc),
             "temperature": d_rate_d_T,
             "pol_factor": d_rate_d_pf,
@@ -846,18 +891,29 @@ class Layer(layers.Layer):
             blocks = transport.flux_partials(
                 T, gas, (c[:, :-1] + c[:, 1:]) / 2, (c[:, 1:] - c[:, :-1]) / spacing
             )
-            Gc, Gg = blocks["concentrations"], blocks["concentration_gradient"]  # (S, S, Z-1, n_x)
+            Gc, Gg = (
+                blocks["concentrations"],
+                blocks["concentration_gradient"],
+            )  # (S, S, Z-1, n_x)
             d_flux_T[:, 1:-1] = blocks["temperature"]
             for k in range(1, n_z):
                 d_flux[:, k, :, k - 1] = Gc[:, :, k - 1] / 2 - Gg[:, :, k - 1] / spacing
                 d_flux[:, k, :, k] = Gc[:, :, k - 1] / 2 + Gg[:, :, k - 1] / spacing
         if channel_concentrations is not None:
-            face, node, direction = (0, 0, 1) if channel_at_start else (n_z, n_z - 1, -1)
+            face, node, direction = (
+                (0, 0, 1) if channel_at_start else (n_z, n_z - 1, -1)
+            )
             cc = np.asarray(channel_concentrations, dtype=float)
             blocks = transport.flux_partials(
-                T, gas, (c[:, node] + cc) / 2, direction * (c[:, node] - cc) / (spacing / 2)
+                T,
+                gas,
+                (c[:, node] + cc) / 2,
+                direction * (c[:, node] - cc) / (spacing / 2),
             )
-            Gc, Gg = blocks["concentrations"], blocks["concentration_gradient"]  # (S, S, n_x)
+            Gc, Gg = (
+                blocks["concentrations"],
+                blocks["concentration_gradient"],
+            )  # (S, S, n_x)
             d_flux[:, face, :, node] += Gc / 2 + direction * Gg * 2 / spacing
             d_flux_channel[:, face] = Gc / 2 - direction * Gg * 2 / spacing
             d_flux_T[:, face] = blocks["temperature"]
@@ -893,7 +949,10 @@ def interface_flux_jacobian(first, second, c_first, c_second, T, gas):
     """
     d1 = first.delta / c_first.shape[1] / 2
     d2 = second.delta / c_second.shape[1] / 2
-    c1, c2 = np.asarray(c_first, dtype=float)[:, -1], np.asarray(c_second, dtype=float)[:, 0]
+    c1, c2 = (
+        np.asarray(c_first, dtype=float)[:, -1],
+        np.asarray(c_second, dtype=float)[:, 0],
+    )
     face = (d2 * c1 + d1 * c2) / (d1 + d2)
     transports = (first.porous_transport(), second.porous_transport())
     for transport in transports:
@@ -914,7 +973,11 @@ def interface_flux_jacobian(first, second, c_first, c_second, T, gas):
     # Series resistances of the two half cells; each flux law is linear in the gradient
     zero = np.zeros_like(c1)
     inverse_M = [
-        np.linalg.inv(-np.moveaxis(t.flux_partials(T, gas, face, zero)["concentration_gradient"], -1, 0))
+        np.linalg.inv(
+            -np.moveaxis(
+                t.flux_partials(T, gas, face, zero)["concentration_gradient"], -1, 0
+            )
+        )
         for t in transports
     ]  # (n_x, S, S)
     K = np.linalg.inv(d1 * inverse_M[0] + d2 * inverse_M[1])
@@ -922,7 +985,9 @@ def interface_flux_jacobian(first, second, c_first, c_second, T, gas):
     d_face = np.zeros_like(K)
     d_T = np.zeros(flux.shape)
     for d, inv, transport in zip((d1, d2), inverse_M, transports):
-        gradient = np.einsum("xij,jx->ix", inv, flux)  # M^-1 N, minus the half-cell gradient
+        gradient = np.einsum(
+            "xij,jx->ix", inv, flux
+        )  # M^-1 N, minus the half-cell gradient
         blocks = transport.flux_partials(T, gas, face, gradient)
         K_inv = np.einsum("xij,xjk->xik", K, inv) * d
         d_face -= np.einsum("xij,jkx->xik", K_inv, blocks["concentrations"])

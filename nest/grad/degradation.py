@@ -33,6 +33,7 @@ class DegradationGradients(degradation.Degradation):
     """Typical size of the material variable, used for ODE tolerances."""
 
     if TYPE_CHECKING:  # every model defines these as differentiable methods
+
         @differentiable
         def material_dt(self, m, state, time, eta_fuel=None, **kwargs): ...
 
@@ -70,7 +71,9 @@ class DegradationGradients(degradation.Degradation):
         partials = {}
         for name in PARTIALS:
             if name in gradients:
-                partials[name] = gradients[name](self, m, state, time, eta_fuel=eta_fuel)
+                partials[name] = gradients[name](
+                    self, m, state, time, eta_fuel=eta_fuel
+                )
             elif name == "n_fuel":
                 partials[name] = np.zeros(np.size(state.n_fuel))
             else:
@@ -108,7 +111,9 @@ class NoDegradation(DegradationGradients, degradation.NoDegradation):
         float
             material degradation rate; always 0
         """
-        return as_output(super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs))
+        return as_output(
+            super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs)
+        )
 
     @material_dt.grad("m")
     def _material_dt_grad_m(self, m, state, time, eta_fuel=None, **kwargs):
@@ -356,7 +361,9 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         dz = self.z_ij.grad_r_i(self.psi_ed, self.psi_el, r_ed, self.r0_el)
         neck = min(r_ed, self.r0_el)
         dneck = 1.0 if r_ed < self.r0_el else 0.0
-        return as_output(c * ((dneck * z + neck * dz) / r_ed**3 - 3 * neck * z / r_ed**4))
+        return as_output(
+            c * ((dneck * z + neck * dz) / r_ed**3 - 3 * neck * z / r_ed**4)
+        )
 
     @differentiable
     def l_tpb_eff(self, r_ed):
@@ -419,7 +426,9 @@ class NickelAgglomeration(DegradationGradients, degradation.NickelAgglomeration)
         float
             Ni radius rate of change [μm/h]
         """
-        return as_output(super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs))
+        return as_output(
+            super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs)
+        )
 
     @material_dt.grad("m")
     def _material_dt_grad_m(self, m, state, time, eta_fuel=None, **kwargs):
@@ -622,7 +631,9 @@ class NickelMigration(DegradationGradients, degradation.NickelMigration):
         else:
             rate, rate_grad = self.rate, self.rate_grad
         if rate is None:
-            raise ValueError("NickelMigration: threshold reached without rate_after_threshold")
+            raise ValueError(
+                "NickelMigration: threshold reached without rate_after_threshold"
+            )
         if rate_grad is not None:
             return tuple(float(g) for g in rate_grad(T, j, eta))
         if not self._warned:
@@ -633,7 +644,9 @@ class NickelMigration(DegradationGradients, degradation.NickelMigration):
             )
             self._warned = True
         steps = np.array([1e-6 * T, 1e-6 * max(abs(j), 1.0), 1e-7])
-        grad = central_difference(lambda x: rate(*x), np.array([T, j, eta], dtype=float), steps, warn=False)
+        grad = central_difference(
+            lambda x: rate(*x), np.array([T, j, eta], dtype=float), steps, warn=False
+        )
         return tuple(float(g) for g in grad)
 
     @differentiable
@@ -659,7 +672,9 @@ class NickelMigration(DegradationGradients, degradation.NickelMigration):
         float
             Ni-depleted zone growth rate [m/h]
         """
-        return as_output(super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs))
+        return as_output(
+            super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs)
+        )
 
     @material_dt.grad("m")
     def _material_dt_grad_m(self, m, state, time, eta_fuel=None, **kwargs):
@@ -805,7 +820,9 @@ class InterconnectOxidation(DegradationGradients, degradation.InterconnectOxidat
         float
             rate of change of oxide layer thickness squared [m^2/h]
         """
-        return as_output(super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs))
+        return as_output(
+            super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs)
+        )
 
     @material_dt.grad("m")
     def _material_dt_grad_m(self, m, state, time, eta_fuel=None, **kwargs):
@@ -964,7 +981,9 @@ class ChromiumPoison(DegradationGradients, degradation.ChromiumPoison):
         float
             polarization degradation ratio rate of change [1/h]
         """
-        return as_output(super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs))
+        return as_output(
+            super().material_dt(m, state, time, eta_fuel=eta_fuel, **kwargs)
+        )
 
     @material_dt.grad("m")
     def _material_dt_grad_m(self, m, state, time, eta_fuel=None, **kwargs):

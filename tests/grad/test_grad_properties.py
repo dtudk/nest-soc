@@ -35,7 +35,9 @@ def test_pressure_broadcasts():
     P = np.array([1e5, 2e5, 3e5])
     grad = BasicSpecies.N2.viscosity.grad_T(1000.0, P)
     assert grad.shape == P.shape  # one gradient per pressure
-    np.testing.assert_allclose(grad, BasicSpecies.N2.viscosity.grad_T(1000.0))  # all equal
+    np.testing.assert_allclose(
+        grad, BasicSpecies.N2.viscosity.grad_T(1000.0)
+    )  # all equal
 
 
 def test_species_without_fit_raises():

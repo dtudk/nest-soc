@@ -50,7 +50,9 @@ def theta_slices(boundary: BoundaryData) -> dict:
         arrays are not parameters of the steady and degradation gradients.
     """
     if getattr(boundary, "time", None) is not None:
-        raise NotImplementedError("gradients need a constant load (boundary.time is None)")
+        raise NotImplementedError(
+            "gradients need a constant load (boundary.time is None)"
+        )
     slices, start = {}, 0
     for name in THETA:
         size = np.size(getattr(boundary, name))

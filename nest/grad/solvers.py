@@ -82,7 +82,10 @@ class AnalyticJacobian(FiniteDifferenceJacobian):
         return scipy.sparse.bmat(
             [
                 [jacobian, scipy.sparse.csr_matrix(voltage_column[:, None])],
-                [scipy.sparse.csr_matrix(mean_row[None, :]), scipy.sparse.csr_matrix([[corner]])],
+                [
+                    scipy.sparse.csr_matrix(mean_row[None, :]),
+                    scipy.sparse.csr_matrix([[corner]]),
+                ],
             ],
             format="csc",
         )
@@ -102,7 +105,9 @@ def supports_analytic_jacobian(cell) -> bool:
     bool
         True for a :class:`nest.grad.cell.Cell`
     """
-    from nest.grad.cell import Cell  # nest.grad.cell imports the layers; keep this module light
+    from nest.grad.cell import (
+        Cell,
+    )  # nest.grad.cell imports the layers; keep this module light
 
     return isinstance(cell, Cell)
 
@@ -131,8 +136,12 @@ class SteadyStateSolver(steadystate.SteadyStateSolver):
         jacobian: str = "analytic",
     ):
         if jacobian not in ("analytic", "finite_difference"):
-            raise ValueError(f"jacobian must be 'analytic' or 'finite_difference', not {jacobian!r}")
-        super().__init__(tol=tol, xtol=xtol, maxiter=maxiter, reuse_jacobian=reuse_jacobian)
+            raise ValueError(
+                f"jacobian must be 'analytic' or 'finite_difference', not {jacobian!r}"
+            )
+        super().__init__(
+            tol=tol, xtol=xtol, maxiter=maxiter, reuse_jacobian=reuse_jacobian
+        )
         self.jacobian = jacobian
         self._warned = False
 
@@ -221,11 +230,22 @@ class TransientSolver(time_integrator.TransientSolver):
         warning.
     """
 
-    def __init__(self, steady_solver=None, method="BDF", rtol=1e-6, atol=1e-9, jacobian="analytic"):
+    def __init__(
+        self,
+        steady_solver=None,
+        method="BDF",
+        rtol=1e-6,
+        atol=1e-9,
+        jacobian="analytic",
+    ):
         if jacobian not in ("analytic", "finite_difference"):
-            raise ValueError(f"jacobian must be 'analytic' or 'finite_difference', not {jacobian!r}")
+            raise ValueError(
+                f"jacobian must be 'analytic' or 'finite_difference', not {jacobian!r}"
+            )
         super().__init__(
-            steady_solver=SteadyStateSolver() if steady_solver is None else steady_solver,
+            steady_solver=SteadyStateSolver()
+            if steady_solver is None
+            else steady_solver,
             method=method,
             rtol=rtol,
             atol=atol,
@@ -234,8 +254,17 @@ class TransientSolver(time_integrator.TransientSolver):
         self._analytic = False
         self._warned = False
 
-    def solve(self, cell, boundary, time, mode="voltage", initial_state=None, degradation=None,
-              options=None, circuit=None):
+    def solve(
+        self,
+        cell,
+        boundary,
+        time,
+        mode="voltage",
+        initial_state=None,
+        degradation=None,
+        options=None,
+        circuit=None,
+    ):
         """
         Integrate the cell state in time, as the base solver.
 
@@ -261,8 +290,14 @@ class TransientSolver(time_integrator.TransientSolver):
         self._analytic = analytic
         try:
             return super().solve(
-                cell, boundary, time, mode=mode, initial_state=initial_state,
-                degradation=degradation, options=options, circuit=circuit,
+                cell,
+                boundary,
+                time,
+                mode=mode,
+                initial_state=initial_state,
+                degradation=degradation,
+                options=options,
+                circuit=circuit,
             )
         finally:
             self._analytic = False
@@ -312,15 +347,25 @@ class TransientSolver(time_integrator.TransientSolver):
             j = current / cell.area
         state = kwargs["template"].from_vector(x)
         point = copy.copy(boundary)
-        point.V = self._voltage(cell, state, boundary, t_load, mode, degradation, terms, j)
-        d_state, d_voltage = cell.state_derivative_jacobian(state, point, degradation, terms)
+        point.V = self._voltage(
+            cell, state, boundary, t_load, mode, degradation, terms, j
+        )
+        d_state, d_voltage = cell.state_derivative_jacobian(
+            state, point, degradation, terms
+        )
         n_cell = x.size
 
         # dV/d(state) and dV/d(current): zero under a held voltage
         d_V = np.zeros(y.size)
         if mode == "current":
-            resistance = cell.resistance(float(boundary.T), degradation) if terms is None else terms.resistance
-            conductance = np.broadcast_to(1 / np.asarray(resistance, dtype=float), (cell.elements,))
+            resistance = (
+                cell.resistance(float(boundary.T), degradation)
+                if terms is None
+                else terms.resistance
+            )
+            conductance = np.broadcast_to(
+                1 / np.asarray(resistance, dtype=float), (cell.elements,)
+            )
             indices, _ = cell._indices(state)
             weight = conductance / np.sum(conductance)
             d_V[indices["pa"][0]] += weight
@@ -329,17 +374,29 @@ class TransientSolver(time_integrator.TransientSolver):
                 d_V[n_cell] = -1 / (cell.area * np.mean(conductance))
 
         if circuit is not None:
-            d_state = scipy.sparse.block_diag((d_state, scipy.sparse.csr_matrix((2, 2))))
+            d_state = scipy.sparse.block_diag(
+                (d_state, scipy.sparse.csr_matrix((2, 2)))
+            )
             d_voltage = np.r_[d_voltage, 1 / circuit.inductance, 0.0]
             circuit_rows = scipy.sparse.csr_matrix(
-                ([-circuit.resistance / circuit.inductance, -1 / circuit.inductance, 1 / circuit.capacitance],
-                 ([n_cell, n_cell, n_cell + 1], [n_cell, n_cell + 1, n_cell])),
+                (
+                    [
+                        -circuit.resistance / circuit.inductance,
+                        -1 / circuit.inductance,
+                        1 / circuit.capacitance,
+                    ],
+                    ([n_cell, n_cell, n_cell + 1], [n_cell, n_cell + 1, n_cell]),
+                ),
                 shape=(y.size, y.size),
             )
             d_state = d_state + circuit_rows
-        jacobian = d_state + scipy.sparse.csr_matrix(d_voltage[:, None]) @ scipy.sparse.csr_matrix(d_V[None, :])
+        jacobian = d_state + scipy.sparse.csr_matrix(
+            d_voltage[:, None]
+        ) @ scipy.sparse.csr_matrix(d_V[None, :])
         scale = scipy.sparse.diags(y_scale)
-        return scipy.sparse.csc_matrix(scipy.sparse.diags(1 / y_scale) @ jacobian @ scale)
+        return scipy.sparse.csc_matrix(
+            scipy.sparse.diags(1 / y_scale) @ jacobian @ scale
+        )
 
 
 @dataclass
@@ -388,7 +445,10 @@ class Sensitivity:
         """
         columns = self.names[name]
         return Sensitivity(
-            self.state[:, columns], self.voltage[columns], self.current_density[:, columns], {}
+            self.state[:, columns],
+            self.voltage[columns],
+            self.current_density[:, columns],
+            {},
         )
 
 
@@ -495,7 +555,9 @@ class SteadyLinearization:
         Sensitivity
             derivatives of the state, voltage and local currents
         """
-        d_x = -self._lu.solve(np.asarray(d_r, dtype=float)) * self.unknown_scale[:, None]
+        d_x = (
+            -self._lu.solve(np.asarray(d_r, dtype=float)) * self.unknown_scale[:, None]
+        )
         n_states = self.problem.n_states
         d_state = d_x[:n_states]
         if self.problem.mode == "current":
@@ -556,8 +618,14 @@ class SteadyLinearization:
             ``"multiplier"``: λ for the scaled residual
         """
         n_states = self.problem.n_states
-        g_state = np.zeros(n_states) if state is None else np.asarray(state, dtype=float)
-        g_current = None if current_density is None else np.asarray(current_density, dtype=float)
+        g_state = (
+            np.zeros(n_states) if state is None else np.asarray(state, dtype=float)
+        )
+        g_current = (
+            None
+            if current_density is None
+            else np.asarray(current_density, dtype=float)
+        )
         g_x = g_state.copy()
         if g_current is not None:
             g_x = g_x + self._d_current.T @ g_current
@@ -636,7 +704,9 @@ class VoltageLimit:
             ``(psi_t, psi_y, psi_theta)``; psi_theta in the layout of
             :func:`nest.grad.boundary.flatten`
         """
-        _, sens_y, sens_theta = self.solver._steady_sensitivities(self.cell, self.boundary, self.mode, y)
+        _, sens_y, sens_theta = self.solver._steady_sensitivities(
+            self.cell, self.boundary, self.mode, y
+        )
         return 0.0, sens_y.voltage, sens_theta.voltage
 
 
@@ -661,7 +731,14 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
 
     steady_solver: SteadyStateSolver
 
-    def __init__(self, steady_solver=None, method="RK23", rtol=1e-3, atol=1e-6, adjoint_t_min=1e-6):
+    def __init__(
+        self,
+        steady_solver=None,
+        method="RK23",
+        rtol=1e-3,
+        atol=1e-6,
+        adjoint_t_min=1e-6,
+    ):
         super().__init__(
             SteadyStateSolver() if steady_solver is None else steady_solver,
             method=method,
@@ -669,7 +746,9 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
             atol=atol,
         )
         if not hasattr(self.steady_solver, "linearize"):
-            raise TypeError("the steady solver must be a nest.grad.solvers.SteadyStateSolver")
+            raise TypeError(
+                "the steady solver must be a nest.grad.solvers.SteadyStateSolver"
+            )
         self.adjoint_t_min = adjoint_t_min
 
     def _steady_sensitivities(self, cell, boundary, mode, y):
@@ -711,12 +790,20 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
             ``f`` (n_y,), ``J_y`` (n_y, n_y) and ``J_theta`` (n_y, len(θ)) in the
             layout of :func:`nest.grad.boundary.flatten`
         """
-        (result, point), sens_y, sens_theta = self._steady_sensitivities(cell, boundary, mode, y)
+        (result, point), sens_y, sens_theta = self._steady_sensitivities(
+            cell, boundary, mode, y
+        )
         state = result.cell_state
         rate = cell.degradation_rate_jacobian(state, point, y, t)
         f = cell.degradation_rate(state, point, y, t)
-        J_y = rate["state"] @ sens_y.state + np.outer(rate["voltage"], sens_y.voltage) + rate["y"]
-        J_theta = rate["state"] @ sens_theta.state + np.outer(rate["voltage"], sens_theta.voltage)
+        J_y = (
+            rate["state"] @ sens_y.state
+            + np.outer(rate["voltage"], sens_y.voltage)
+            + rate["y"]
+        )
+        J_theta = rate["state"] @ sens_theta.state + np.outer(
+            rate["voltage"], sens_theta.voltage
+        )
         for name in ("T", "P", "fuel_pressure", "air_pressure", "n_fuel", "n_air"):
             J_theta[:, sens_theta.names[name]] += rate[name].reshape(len(f), -1)
         return f, J_y, J_theta
@@ -731,7 +818,11 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
             solve_ivp result
         """
         self._state, self._voltage = None, None
-        settings: dict[str, Any] = {"method": self.method, "rtol": self.rtol, "atol": self.atol}
+        settings: dict[str, Any] = {
+            "method": self.method,
+            "rtol": self.rtol,
+            "atol": self.atol,
+        }
         settings.update(options or {})
         events = settings.pop("events", None)
         sol = scipy.integrate.solve_ivp(
@@ -744,7 +835,9 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
         )
         if sol.status == -1:
             raise RuntimeError(f"Time integration failed: {sol.message}")
-        sol.event_functions = [] if events is None else ([events] if callable(events) else list(events))
+        sol.event_functions = (
+            [] if events is None else ([events] if callable(events) else list(events))
+        )
         return sol
 
     @staticmethod
@@ -772,7 +865,9 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
                     if above.size and above[0] > 0:
                         k = above[0]
                         time = scipy.optimize.brentq(
-                            lambda t, slot=slot: sol.sol(t)[slot] - limit, sol.t[k - 1], sol.t[k]
+                            lambda t, slot=slot: sol.sol(t)[slot] - limit,
+                            sol.t[k - 1],
+                            sol.t[k],
                         )
                         crossings.append((time, slot))
             i += 1
@@ -790,7 +885,11 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
             ``(lambda, mu, index)``: adjoint values and the event that fired, or
             ``(g_y, 0, None)`` without one
         """
-        fired = [k for k, times in enumerate(sol.t_events or []) if len(times) and times[-1] == sol.t[-1]]
+        fired = [
+            k
+            for k, times in enumerate(sol.t_events or [])
+            if len(times) and times[-1] == sol.t[-1]
+        ]
         if sol.status != 1 or not fired:
             return g_y, np.zeros(n_theta), None
         index = fired[0]
@@ -810,14 +909,23 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
             psi_t = (event(t + h_t, y) - event(t - h_t, y)) / (2 * h_t)
             steps = 1e-6 * np.maximum(np.abs(y), 1e-12)
             psi_y = np.array(
-                [(event(t, y + h * e) - event(t, y - h * e)) / (2 * h) for h, e in zip(steps, np.eye(y.size))]
+                [
+                    (event(t, y + h * e) - event(t, y - h * e)) / (2 * h)
+                    for h, e in zip(steps, np.eye(y.size))
+                ]
             )
             psi_theta = np.zeros(n_theta)
         kappa = (g_t + g_y @ f) / (psi_t + psi_y @ f)
         return g_y - kappa * psi_y, -kappa * np.asarray(psi_theta, dtype=float), index
 
     def gradient(
-        self, cell, boundary, time_final, mode="current", objective_grad=None, objective_time_grad=0.0,
+        self,
+        cell,
+        boundary,
+        time_final,
+        mode="current",
+        objective_grad=None,
+        objective_time_grad=0.0,
         options=None,
     ):
         r"""
@@ -866,13 +974,17 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
         g_y[-1] = 1.0
         if objective_grad is not None:
             g_y = np.asarray(objective_grad(y_end), dtype=float).reshape(n_y)
-        lam, mu, event = self._event_end(cell, boundary, mode, sol, g_y, float(objective_time_grad), n_theta)
+        lam, mu, event = self._event_end(
+            cell, boundary, mode, sol, g_y, float(objective_time_grad), n_theta
+        )
 
         cache = {}
 
         def jacobians(t):
             if t not in cache:
-                cache[t] = self.reduced_jacobians(cell, boundary, mode, sol.sol(t), t)[1:]
+                cache[t] = self.reduced_jacobians(cell, boundary, mode, sol.sol(t), t)[
+                    1:
+                ]
             return cache[t]
 
         # Backward in s = sqrt(t): the t^(-1/2) of J_y from oxidation cancels
@@ -886,14 +998,18 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
         backward = {
             "method": "RK45",
             "rtol": self.rtol,
-            "atol": self.rtol * g_scale * np.concatenate((y_scale[-1] / y_scale, np.full(n_theta, 1.0))),
+            "atol": self.rtol
+            * g_scale
+            * np.concatenate((y_scale[-1] / y_scale, np.full(n_theta, 1.0))),
         }
         a = np.concatenate((lam, mu))
         top = t_end
         for t_cross, slot in self._saturations(cell, sol) + [(t_eps, None)]:
             if t_cross >= top:
                 continue
-            step = scipy.integrate.solve_ivp(rhs, (np.sqrt(top), np.sqrt(t_cross)), a, **backward)
+            step = scipy.integrate.solve_ivp(
+                rhs, (np.sqrt(top), np.sqrt(t_cross)), a, **backward
+            )
             if step.status == -1:
                 raise RuntimeError(f"adjoint solve failed: {step.message}")
             a = step.y[:, -1].copy()
@@ -904,4 +1020,11 @@ class AsymptoticSolver(time_integrator.AsymptoticSolver):
         # (0, t_eps) with the values at t_eps
         _, J_theta = jacobians(t_eps)
         a[n_y:] += J_theta.T @ a[:n_y] * t_eps
-        return {"theta": a[n_y:], "names": names, "initial": a[:n_y], "time": t_end, "y": y_end, "event": event}
+        return {
+            "theta": a[n_y:],
+            "names": names,
+            "initial": a[:n_y],
+            "time": t_end,
+            "y": y_end,
+            "event": event,
+        }

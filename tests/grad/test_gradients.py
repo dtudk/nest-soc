@@ -31,12 +31,26 @@ from nest.grad.differentiable import differentiable
 species = properties.BasicSpecies
 # Kinetic parameters from nest/examples/eis_grid_independence.py.
 FUEL = dict(
-    gas=properties.Mixture((species.H2, species.H2O)), nu=[-1, 1], n_e=2,
-    alpha=0.59, beta=0.41, theta=1, E_act=1.6e5, p=[-0.1, 0.33], gamma=60.0,
+    gas=properties.Mixture((species.H2, species.H2O)),
+    nu=[-1, 1],
+    n_e=2,
+    alpha=0.59,
+    beta=0.41,
+    theta=1,
+    E_act=1.6e5,
+    p=[-0.1, 0.33],
+    gamma=60.0,
 )
 AIR = dict(
-    gas=properties.Mixture((species.O2, species.N2)), nu=[-0.5, 0], n_e=2,
-    alpha=0.65, beta=0.35, theta=1, E_act=1.496e5, p=[0.22, 0], gamma=10.0,
+    gas=properties.Mixture((species.O2, species.N2)),
+    nu=[-0.5, 0],
+    n_e=2,
+    alpha=0.65,
+    beta=0.35,
+    theta=1,
+    E_act=1.496e5,
+    p=[0.22, 0],
+    gamma=10.0,
 )
 
 # Example objects to test each class on.
@@ -47,12 +61,17 @@ INSTANCES = {
         properties.Mixture((species.O2, species.N2)),
     ],
     kinetics.Kinetic: [kinetics.Kinetic(**FUEL), kinetics.Kinetic(**AIR)],
-    kinetics.ButlerVolmer: [kinetics.ButlerVolmer(**FUEL), kinetics.ButlerVolmer(**AIR)],
+    kinetics.ButlerVolmer: [
+        kinetics.ButlerVolmer(**FUEL),
+        kinetics.ButlerVolmer(**AIR),
+    ],
 }
 
 # Sample values per argument name (vectors, so the full Jacobian is checked).
 INPUTS = {
-    "T": np.array([600.0, 950.0, 1400.0]),  # temperature [K]; avoids the 1000 K NASA range switch
+    "T": np.array(
+        [600.0, 950.0, 1400.0]
+    ),  # temperature [K]; avoids the 1000 K NASA range switch
     "P": np.array([1.0e5, 2.0e5, 3.0e5]),  # pressure [Pa]
     "j": 3000.0,  # current density [A/m^2]
     "j0": np.array([500.0, 1000.0, 2000.0]),  # exchange current density [A/m^2]
@@ -61,7 +80,9 @@ INPUTS = {
 
 # Per-class overrides of INPUTS; each dict gives one set of test cases.
 CLASS_INPUTS = {
-    properties.Mixture: [{"xs": np.array([0.3, 0.7]), "i": 0, "j": 1}],  # j: species index
+    properties.Mixture: [
+        {"xs": np.array([0.3, 0.7]), "i": 0, "j": 1}
+    ],  # j: species index
     kinetics.Kinetic: [
         {"Ps": np.array([4.0e4, 6.0e4])},  # partial pressures [Pa], one location
         {"Ps": np.array([[4.0e4, 5.0e4, 6.0e4], [6.0e4, 5.0e4, 4.0e4]])},  # 3 locations
@@ -90,7 +111,11 @@ for _path in sorted(Path(__file__).parent.glob("cases_*.py")):
     _module = importlib.import_module(_path.stem)
     for _name in ("INPUTS", "STEP_FLOOR"):
         globals()[_name].update(getattr(_module, _name, {}))
-    for _name in ("INSTANCES", "CLASS_INPUTS", "METHOD_INPUTS"):  # lists extend the existing ones
+    for _name in (
+        "INSTANCES",
+        "CLASS_INPUTS",
+        "METHOD_INPUTS",
+    ):  # lists extend the existing ones
         for _cls, _items in getattr(_module, _name, {}).items():
             globals()[_name][_cls] = globals()[_name].get(_cls, []) + list(_items)
     EXCLUDE |= set(getattr(_module, "EXCLUDE", ()))
@@ -159,11 +184,15 @@ def _cases():
         for i, obj in enumerate(INSTANCES.get(cls, [None])):
             if f"{name}[{i}]" in EXCLUDE:
                 continue
-            for k, inputs in enumerate(METHOD_INPUTS.get(name, CLASS_INPUTS.get(cls, [{}]))):
+            for k, inputs in enumerate(
+                METHOD_INPUTS.get(name, CLASS_INPUTS.get(cls, [{}]))
+            ):
                 case_id = f"{cls.__name__}.{method_name}.grad_{variable}[{i}-{k}]"
                 marks = [pytest.mark.slow] if inputs.get("_slow") else []
                 cases.append(
-                    pytest.param(cls, obj, method_name, variable, inputs, id=case_id, marks=marks)
+                    pytest.param(
+                        cls, obj, method_name, variable, inputs, id=case_id, marks=marks
+                    )
                 )
     return cases
 
@@ -198,7 +227,9 @@ def test_differentiable_methods_found():
 
 
 @pytest.mark.parametrize("cls, obj, method_name, variable, class_inputs", _cases())
-def test_gradient_matches_finite_difference(cls, obj, method_name, variable, class_inputs):
+def test_gradient_matches_finite_difference(
+    cls, obj, method_name, variable, class_inputs
+):
     assert obj is not None, f"add example objects for {cls.__name__} to INSTANCES"
     method = getattr(obj, method_name)
     gradient = getattr(method, f"grad_{variable}")
@@ -222,14 +253,19 @@ def test_gradient_matches_finite_difference(cls, obj, method_name, variable, cla
         holder = next(
             (k for k, v in kwargs.items() if isinstance(v, BoundaryData)), None
         )
-        assert holder is not None, f"{variable!r} is neither an argument nor a boundary attribute"
+        assert holder is not None, (
+            f"{variable!r} is neither an argument nor a boundary attribute"
+        )
         x = getattr(kwargs[holder], variable)
     else:
         x = kwargs[variable]
 
     def call(func, x_new):
         # Fresh copies every call: some methods mutate their BoundaryData.
-        args = {k: copy.deepcopy(v) if isinstance(v, BoundaryData) else v for k, v in kwargs.items()}
+        args = {
+            k: copy.deepcopy(v) if isinstance(v, BoundaryData) else v
+            for k, v in kwargs.items()
+        }
         if holder is None:
             args[variable] = x_new
         else:
@@ -273,7 +309,9 @@ def test_gradient_matches_finite_difference(cls, obj, method_name, variable, cla
     scale = np.max(np.abs(numerical))
     rel_diff = np.max(np.abs(full - numerical)) / (scale if scale > 0 else 1.0)
     if rel_diff > FAIL_TOL:
-        pytest.fail(f"{label}: differs from finite difference by {rel_diff:.1e} (> {FAIL_TOL})")
+        pytest.fail(
+            f"{label}: differs from finite difference by {rel_diff:.1e} (> {FAIL_TOL})"
+        )
     if rel_diff > WARN_TOL:
         warnings.warn(
             f"{label}: differs from finite difference by {rel_diff:.1e} (> {WARN_TOL})",

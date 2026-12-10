@@ -29,6 +29,7 @@ def _unravel_specie_init(
     """
     return specie.cs, specie.M, specie.V
 
+
 class Specie(properties.Specie):
     """
     Ideal gas specie with analytical property gradients.
@@ -378,7 +379,10 @@ class Mixture(properties.Mixture):
         x = np.asarray(xs, dtype=float)
         mu, dmu, _, _, D, dD = self._wilke_terms(T, xs)
         return as_output(
-            sum(x[i] * (dmu[i] * D[i] - mu[i] * dD[i]) / D[i] ** 2 for i in range(len(mu)))
+            sum(
+                x[i] * (dmu[i] * D[i] - mu[i] * dD[i]) / D[i] ** 2
+                for i in range(len(mu))
+            )
         )
 
     @viscosity.grad("xs")
@@ -600,9 +604,7 @@ class Mixture(properties.Mixture):
             Entropy per mole fraction [J/mol.K].
         """
         x = np.asarray(xs, dtype=float)
-        terms = [
-            np.asarray(s.s(T, P * x[k])) - R for k, s in enumerate(self.species)
-        ]
+        terms = [np.asarray(s.s(T, P * x[k])) - R for k, s in enumerate(self.species)]
         shape = np.broadcast_shapes(np.shape(T), np.shape(P), x[0].shape)
         return stack_species(terms, x, shape)
 
@@ -639,7 +641,9 @@ class Mixture(properties.Mixture):
         """
         x = np.asarray(xs, dtype=float)
         shape = np.broadcast_shapes(np.shape(T), np.shape(P), x[0].shape)
-        value = -sum(x[i] * np.asarray(s.s(T, P * x[i])) for i, s in enumerate(self.species))
+        value = -sum(
+            x[i] * np.asarray(s.s(T, P * x[i])) for i, s in enumerate(self.species)
+        )
         return as_output(np.broadcast_to(value, shape))
 
     @g.grad("P")

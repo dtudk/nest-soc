@@ -116,13 +116,20 @@ def central_difference(func, x, step=None, warn=True):
             stacklevel=2,
         )
     x = np.asarray(x, dtype=float)
-    steps = None if step is None else np.broadcast_to(np.asarray(step, dtype=float), x.shape)
+    steps = (
+        None
+        if step is None
+        else np.broadcast_to(np.asarray(step, dtype=float), x.shape)
+    )
     columns = []
     for k in range(x.size):
         h = steps.flat[k] if steps is not None else 1e-6 * max(abs(x.flat[k]), 1.0)
         dx = np.zeros_like(x)
         dx.flat[k] = h
-        df = (np.asarray(func(x + dx), dtype=float) - np.asarray(func(x - dx), dtype=float)) / (2 * h)
+        df = (
+            np.asarray(func(x + dx), dtype=float)
+            - np.asarray(func(x - dx), dtype=float)
+        ) / (2 * h)
         columns.append(df)
     value = np.stack(columns, axis=-1).reshape(np.shape(columns[0]) + x.shape)
     return as_output(value)

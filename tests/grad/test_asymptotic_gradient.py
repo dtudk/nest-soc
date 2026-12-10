@@ -23,8 +23,11 @@ slow = pytest.mark.slow
 def aged_cell(r_ed_max=500e-9):
     # Ni agglomeration, Cr poisoning and oxidation on a two-element cell
     model = resolved_cell(
-        with_oxide=True, elements=2,
-        degradation_fuel=degradation.NickelAgglomeration(**{**NI_AGGLOMERATION, "r_ed_max": r_ed_max}),
+        with_oxide=True,
+        elements=2,
+        degradation_fuel=degradation.NickelAgglomeration(
+            **{**NI_AGGLOMERATION, "r_ed_max": r_ed_max}
+        ),
         degradation_air=degradation.ChromiumPoison(**CHROMIUM),
     )
     # NickelAgglomeration.pol_deg is a TPB length (~3e11 1/m^2) used as an
@@ -41,7 +44,9 @@ def operating_point():
 
 
 def _solver(rtol=1e-8):
-    return AsymptoticSolver(SteadyStateSolver(tol=1e-11, xtol=1e-14), method="RK45", rtol=rtol, atol=1e-16)
+    return AsymptoticSolver(
+        SteadyStateSolver(tol=1e-11, xtol=1e-14), method="RK45", rtol=rtol, atol=1e-16
+    )
 
 
 def _moved(point, name, index, step):
@@ -69,9 +74,9 @@ def test_reduced_jacobians_match_finite_differences(mode, energy_balance):
     solver = _solver()
     y = model.initial_degradation()
     n_x = model.elements
-    y[0: 2 * n_x: 2] = 0.28
-    y[1: 2 * n_x: 2] = 0.85
-    y[2 * n_x: 3 * n_x] = 2e-13
+    y[0 : 2 * n_x : 2] = 0.28
+    y[1 : 2 * n_x : 2] = 0.85
+    y[2 * n_x : 3 * n_x] = 2e-13
     y[-1] = 1e4
     f, J_y, J_theta = solver.reduced_jacobians(model, point, mode, y, 50.0)
 
@@ -86,24 +91,45 @@ def test_reduced_jacobians_match_finite_differences(mode, energy_balance):
         numerical = (rate(y + e) - rate(y - e)) / (2 * h)
         # floor: a relative change of 1e-7 in a rate per relative change of the variable
         floor = 1e-7 * np.abs(f) / max(abs(y[k]), 1e-12)
-        assert np.all(np.abs(J_y[:, k] - numerical) <= 1e-4 * np.abs(numerical) + floor), f"y[{k}]"
+        assert np.all(
+            np.abs(J_y[:, k] - numerical) <= 1e-4 * np.abs(numerical) + floor
+        ), f"y[{k}]"
     names = grad_boundary.theta_slices(point)
-    for name, index in (("V" if mode == "voltage" else "j", 0), ("n_fuel", 1), ("n_air", 0), ("T", 0), ("P", 0), ("air_pressure", 0)):
+    for name, index in (
+        ("V" if mode == "voltage" else "j", 0),
+        ("n_fuel", 1),
+        ("n_air", 0),
+        ("T", 0),
+        ("P", 0),
+        ("air_pressure", 0),
+    ):
         value = np.ravel(getattr(point, name))[index]
         # pressures and flows: larger steps, past the noise of the steady re-solves
         h = (1e-3 if "pressure" in name or name.startswith("n_") else 1e-5) * abs(value)
-        numerical = (rate(y, _moved(point, name, index, h)) - rate(y, _moved(point, name, index, -h))) / (2 * h)
+        numerical = (
+            rate(y, _moved(point, name, index, h))
+            - rate(y, _moved(point, name, index, -h))
+        ) / (2 * h)
         column = J_theta[:, names[name].start + index]
         floor = 1e-7 * np.abs(f) / abs(value)
-        assert np.all(np.abs(column - numerical) <= 1e-4 * np.abs(numerical) + floor), name
+        assert np.all(np.abs(column - numerical) <= 1e-4 * np.abs(numerical) + floor), (
+            name
+        )
 
 
 def _final_power(model, point, mode, hours=HOURS, rtol=1e-8):
-    return _solver(rtol).solve(model, point, np.array([0.0, hours]), mode=mode).solution[-1, -1]
+    return (
+        _solver(rtol)
+        .solve(model, point, np.array([0.0, hours]), mode=mode)
+        .solution[-1, -1]
+    )
 
 
 @slow
-@pytest.mark.parametrize(("mode", "energy_balance"), [("current", False), ("voltage", False), ("current", True)])
+@pytest.mark.parametrize(
+    ("mode", "energy_balance"),
+    [("current", False), ("voltage", False), ("current", True)],
+)
 def test_power_gradient_matches_forward_runs(mode, energy_balance):
     model = aged_cell()
     model.energy_balance = energy_balance
@@ -165,7 +191,11 @@ def test_lifetime_to_voltage_limit():
     solver = _solver(rtol=1e-7)
     event = VoltageLimit(solver, model, point, 0.29)
     gradient = solver.gradient(
-        model, point, HOURS, objective_grad=lambda y: np.zeros_like(y), objective_time_grad=1.0,
+        model,
+        point,
+        HOURS,
+        objective_grad=lambda y: np.zeros_like(y),
+        objective_time_grad=1.0,
         options={"events": event},
     )
     assert gradient["event"] == 0 and gradient["time"] < HOURS
@@ -173,9 +203,13 @@ def test_lifetime_to_voltage_limit():
     for name in ("j", "T"):
         value = getattr(point, name)
         h = (1e-3 if "pressure" in name else 1e-4) * abs(value)
-        numerical = (lifetime(_moved(point, name, 0, h)) - lifetime(_moved(point, name, 0, -h))) / (2 * h)
+        numerical = (
+            lifetime(_moved(point, name, 0, h)) - lifetime(_moved(point, name, 0, -h))
+        ) / (2 * h)
         analytic = gradient["theta"][gradient["names"][name].start]
-        assert analytic == pytest.approx(numerical, rel=1e-3, abs=1e-6 * gradient["time"] / abs(value)), name
+        assert analytic == pytest.approx(
+            numerical, rel=1e-3, abs=1e-6 * gradient["time"] / abs(value)
+        ), name
 
 
 def test_gradient_needs_grad_steady_solver():

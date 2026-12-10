@@ -10,7 +10,9 @@ from nest.circuit import ExternalCircuit
 from nest.solvers import time_integrator
 from nest.grad.solvers import SteadyStateSolver, TransientSolver
 
-CIRCUIT = ExternalCircuit(inductance=1e-7, wiring_resistance=5e-4, shunt_resistance=1.0, capacitance=1e-5)
+CIRCUIT = ExternalCircuit(
+    inductance=1e-7, wiring_resistance=5e-4, shunt_resistance=1.0, capacitance=1e-5
+)
 
 CASES = {
     "resolved": lambda: resolved_cell(),
@@ -23,7 +25,7 @@ def _degradation(model):
     if model.count_pol_deg() + model.count_ohm_deg() == 0:
         return None
     y = model.initial_degradation()
-    y[2 * model.elements: 3 * model.elements] = 2e-6  # oxide
+    y[2 * model.elements : 3 * model.elements] = 2e-6  # oxide
     return y
 
 
@@ -42,14 +44,23 @@ def _rhs_arguments(model, mode, circuit):
     rng = np.random.default_rng(4)
     z = x / y_scale * (1 + 0.01 * rng.standard_normal(x.size))
     kwargs = dict(
-        cell=model, boundary=point, mode=mode, template=state, y_scale=y_scale, degradation=y,
-        terms=model.frozen_terms(float(point.T), y), segment=(0.0, 10.0), circuit=circuit,
+        cell=model,
+        boundary=point,
+        mode=mode,
+        template=state,
+        y_scale=y_scale,
+        degradation=y,
+        terms=model.frozen_terms(float(point.T), y),
+        segment=(0.0, 10.0),
+        circuit=circuit,
     )
     return z, kwargs
 
 
 @pytest.mark.parametrize(
-    ("mode", "circuit"), [("voltage", None), ("current", None), ("current", CIRCUIT)], ids=["voltage", "current", "circuit"]
+    ("mode", "circuit"),
+    [("voltage", None), ("current", None), ("current", CIRCUIT)],
+    ids=["voltage", "current", "circuit"],
 )
 @pytest.mark.parametrize("name", list(CASES))
 def test_rhs_jacobian_matches_finite_differences(name, mode, circuit):
@@ -62,7 +73,10 @@ def test_rhs_jacobian_matches_finite_differences(name, mode, circuit):
         h = 1e-6 * max(abs(z[k]), 1e-3)
         e = np.zeros_like(z)
         e[k] = h
-        columns.append((solver.rhs(1.0, z + e, **kwargs) - solver.rhs(1.0, z - e, **kwargs)) / (2 * h))
+        columns.append(
+            (solver.rhs(1.0, z + e, **kwargs) - solver.rhs(1.0, z - e, **kwargs))
+            / (2 * h)
+        )
     numerical = np.stack(columns, axis=1)
     row_scale = np.maximum(np.max(np.abs(numerical), axis=1, keepdims=True), 1e-300)
     error = np.abs(analytic - numerical) / row_scale
@@ -79,28 +93,37 @@ def _step(name, before, after, at=1.0):
 
 
 @pytest.mark.parametrize(
-    ("mode", "name", "before", "after"), [("voltage", "V", 0.8, 0.75), ("current", "j", 2000.0, 1500.0)]
+    ("mode", "name", "before", "after"),
+    [("voltage", "V", 0.8, 0.75), ("current", "j", 2000.0, 1500.0)],
 )
 def test_step_response_matches_finite_difference_run(mode, name, before, after):
     model = resolved_cell(support="coarse")
     point = _step(name, before, after)
     times = np.r_[0.0, 1.0 + np.geomspace(1e-6, 10.0, 30)]
     analytic = TransientSolver(rtol=1e-8, atol=1e-11).solve(model, point, times, mode)
-    numerical = TransientSolver(rtol=1e-8, atol=1e-11, jacobian="finite_difference").solve(model, point, times, mode)
+    numerical = TransientSolver(
+        rtol=1e-8, atol=1e-11, jacobian="finite_difference"
+    ).solve(model, point, times, mode)
     np.testing.assert_allclose(analytic.voltage, numerical.voltage, rtol=1e-6)
-    np.testing.assert_allclose(analytic.current_density, numerical.current_density, rtol=1e-5, atol=1e-3)
+    np.testing.assert_allclose(
+        analytic.current_density, numerical.current_density, rtol=1e-5, atol=1e-3
+    )
 
 
 def test_circuit_interrupt_matches_finite_difference_run():
     model = resolved_cell()
     point = boundary(j=1000.0)
     times = np.r_[0.0, np.geomspace(1e-9, 1.0, 60)]
-    analytic = TransientSolver(rtol=1e-8, atol=1e-11).solve(model, point, times, "current", circuit=CIRCUIT)
-    numerical = TransientSolver(rtol=1e-8, atol=1e-11, jacobian="finite_difference").solve(
+    analytic = TransientSolver(rtol=1e-8, atol=1e-11).solve(
         model, point, times, "current", circuit=CIRCUIT
     )
+    numerical = TransientSolver(
+        rtol=1e-8, atol=1e-11, jacobian="finite_difference"
+    ).solve(model, point, times, "current", circuit=CIRCUIT)
     np.testing.assert_allclose(analytic.voltage, numerical.voltage, rtol=1e-6)
-    np.testing.assert_allclose(analytic.capacitor_voltage, numerical.capacitor_voltage, rtol=1e-5, atol=1e-9)
+    np.testing.assert_allclose(
+        analytic.capacitor_voltage, numerical.capacitor_voltage, rtol=1e-5, atol=1e-9
+    )
 
 
 def test_analytic_jacobian_is_used_and_options_jac_wins():
@@ -110,7 +133,9 @@ def test_analytic_jacobian_is_used_and_options_jac_wins():
     solver = TransientSolver()
     calls = []
     original = solver.rhs_jacobian
-    solver.rhs_jacobian = lambda t, y, **kwargs: calls.append(t) or original(t, y, **kwargs)
+    solver.rhs_jacobian = lambda t, y, **kwargs: (
+        calls.append(t) or original(t, y, **kwargs)
+    )
     solver.solve(model, point, times)
     assert calls
     calls.clear()
@@ -131,9 +156,13 @@ def test_base_cell_falls_back_with_warning():
 
     grad_model = resolved_cell()
     model = BaseCell(
-        area=grad_model.area, elements=grad_model.elements, electrode_fuel=grad_model.electrode_fuel,
-        electrolyte=grad_model.electrolyte, electrode_air=grad_model.electrode_air,
-        fuel_channel=grad_model.fuel_channel, air_channel=grad_model.air_channel,
+        area=grad_model.area,
+        elements=grad_model.elements,
+        electrode_fuel=grad_model.electrode_fuel,
+        electrolyte=grad_model.electrolyte,
+        electrode_air=grad_model.electrode_air,
+        fuel_channel=grad_model.fuel_channel,
+        air_channel=grad_model.air_channel,
     )
     with pytest.warns(UserWarning, match="finite differences"):
         TransientSolver().solve(model, boundary(), np.array([0.0, 1.0]))

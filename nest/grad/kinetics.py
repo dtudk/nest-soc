@@ -57,7 +57,9 @@ class Kinetic(kinetics.Kinetic):
             Exchange current density derivative per K.
         """
         T_array = np.asarray(T, dtype=float)
-        return as_output(super().j_0(T, Ps) * (self.theta / T_array + self.E_act / (R * T_array**2)))
+        return as_output(
+            super().j_0(T, Ps) * (self.theta / T_array + self.E_act / (R * T_array**2))
+        )
 
     @j_0.grad("Ps")
     def _j_0_grad_Ps(self, T, Ps):
@@ -142,7 +144,9 @@ class Kinetic(kinetics.Kinetic):
             value = np.asarray(self.Vt_nernst_half.grad_T(T))
             for nu, partial_pressure in zip(self.nu, Ps):
                 if nu != 0:
-                    value = value + R / (self.n_e * F) * nu * np.log(partial_pressure / P_0)
+                    value = value + R / (self.n_e * F) * nu * np.log(
+                        partial_pressure / P_0
+                    )
             return as_output(value)
         return as_output(
             -sum(
@@ -167,7 +171,9 @@ class Kinetic(kinetics.Kinetic):
         T = np.asarray(T, dtype=float)
         # The base zips nu with Ps (and the species for 1-D Ps): extra Ps entries
         # do not contribute, so nu is zero-padded to len(Ps).
-        n_used = min(len(self.nu), len(Ps), len(self.gas.species) if Ps.ndim == 1 else len(Ps))
+        n_used = min(
+            len(self.nu), len(Ps), len(self.gas.species) if Ps.ndim == 1 else len(Ps)
+        )
         nu = np.zeros(len(Ps))
         nu[:n_used] = self.nu[:n_used]
         if Ps.ndim > 1:
@@ -177,7 +183,9 @@ class Kinetic(kinetics.Kinetic):
             where = np.broadcast_to(nu != 0, shape)
             return as_output(np.divide(numerator, Ps, out=np.zeros(shape), where=where))
         coefficient = R * nu / (self.n_e * F)
-        ratio = np.divide(coefficient, Ps, out=np.zeros(Ps.shape), where=coefficient != 0)
+        ratio = np.divide(
+            coefficient, Ps, out=np.zeros(Ps.shape), where=coefficient != 0
+        )
         return as_output(np.multiply.outer(T, ratio))
 
     @differentiable
@@ -208,7 +216,10 @@ class Kinetic(kinetics.Kinetic):
             Voltage derivative [V/K].
         """
         return as_output(
-            sum(nu_i * np.asarray(gas_i.cp(T)) for nu_i, gas_i in zip(self.nu, self.gas.species))
+            sum(
+                nu_i * np.asarray(gas_i.cp(T))
+                for nu_i, gas_i in zip(self.nu, self.gas.species)
+            )
             / (self.n_e * F)
         )
 
@@ -394,7 +405,9 @@ class ButlerVolmer(kinetics.ButlerVolmer, Kinetic):
         ak, bk, _, _ = self._rates(V, T)
         V = np.asarray(V, dtype=float)
         value = np.expm1(ak * V) - np.expm1(-bk * V)
-        return as_output(np.broadcast_to(value, np.broadcast_shapes(value.shape, np.shape(j0))))
+        return as_output(
+            np.broadcast_to(value, np.broadcast_shapes(value.shape, np.shape(j0)))
+        )
 
     @differentiable
     def dj_dV(self, V, T, j0):
@@ -456,7 +469,9 @@ class ButlerVolmer(kinetics.ButlerVolmer, Kinetic):
         """
         ak, bk, ea, eb = self._rates(V, T)
         value = ak * ea + bk * eb
-        return as_output(np.broadcast_to(value, np.broadcast_shapes(value.shape, np.shape(j0))))
+        return as_output(
+            np.broadcast_to(value, np.broadcast_shapes(value.shape, np.shape(j0)))
+        )
 
     @differentiable
     def dj_dV2(self, V, T, j0):
@@ -521,7 +536,9 @@ class ButlerVolmer(kinetics.ButlerVolmer, Kinetic):
         """
         ak, bk, ea, eb = self._rates(V, T)
         value = ak**2 * ea - bk**2 * eb
-        return as_output(np.broadcast_to(value, np.broadcast_shapes(value.shape, np.shape(j0))))
+        return as_output(
+            np.broadcast_to(value, np.broadcast_shapes(value.shape, np.shape(j0)))
+        )
 
     @differentiable
     def V(self, j, T, j0):
