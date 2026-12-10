@@ -871,6 +871,14 @@ class Cell(cell.Cell):
             vector[column] = 1.0
             return vector
 
+        def scaled(coefficient, gradient):
+            # an exact zero drops out (0 * inf would give NaN in the column of an empty oxide)
+            coefficient = np.asarray(coefficient, dtype=float)
+            if not np.any(coefficient):
+                return 0.0
+            with np.errstate(invalid="ignore"):  # only in the infinite columns
+                return coefficient * gradient
+
         psi_f, psi_a, c_pf, c_pa = state.unpack_states()[:4]
         resistance = np.broadcast_to(np.asarray(self.resistance(T, y), dtype=float), (n_x,))
         driving = -voltage - psi_f[-1] + psi_a[0]
@@ -899,7 +907,8 @@ class Cell(cell.Cell):
             g_resistance = dR_dT[e] * unit(i_T[e])
             for entry in ohm_columns:
                 if entry is not None:
-                    g_resistance = g_resistance + entry[1][e] * unit(i_y[entry[0][e]])
+                    # into its own column only: infinite for an oxide of zero thickness
+                    g_resistance[i_y[entry[0][e]]] += entry[1][e]
             g_current = g_current - current[e] / resistance[e] * g_resistance
             mean_current += g_current / n_x
             T_e, g_T = float(T[e]), unit(i_T[e])
@@ -918,13 +927,13 @@ class Cell(cell.Cell):
             def row(model, m, slot, g_V, eta_fuel=None):
                 partials = model.material_dt_partials(m, layer_state, t, eta_fuel=eta_fuel)
                 return (
-                    partials["m"] * unit(i_y[slot])
-                    + partials["T"] * g_T
-                    + partials["P"] * unit(i_P)
-                    + partials["j"] * g_current
-                    + partials["V"] * g_V
+                    scaled(partials["m"], unit(i_y[slot]))
+                    + scaled(partials["T"], g_T)
+                    + scaled(partials["P"], unit(i_P))
+                    + scaled(partials["j"], g_current)
+                    + scaled(partials["V"], g_V)
                     + np.asarray(partials["n_fuel"], dtype=float) @ g_Ps_f
-                    + (0.0 if eta_fuel is None else partials["eta_fuel"] * g_eta_f)
+                    + (0.0 if eta_fuel is None else scaled(partials["eta_fuel"], g_eta_f))
                 )
 
             i = 0
@@ -943,9 +952,9 @@ class Cell(cell.Cell):
                     m = y[slot]
                     layer_state.V = layer.V_ohm(current[e], T_e, ohm_deg=m)
                     g_V = (
-                        np.asarray(layer.V_ohm.grad_j(current[e], T_e, ohm_deg=m)) * g_current
-                        + np.asarray(layer.V_ohm.grad_T(current[e], T_e, ohm_deg=m)) * g_T
-                        + np.asarray(layer.V_ohm.grad_ohm_deg(current[e], T_e, ohm_deg=m)) * unit(i_y[slot])
+                        scaled(layer.V_ohm.grad_j(current[e], T_e, ohm_deg=m), g_current)
+                        + scaled(layer.V_ohm.grad_T(current[e], T_e, ohm_deg=m), g_T)
+                        + scaled(layer.V_ohm.grad_ohm_deg(current[e], T_e, ohm_deg=m), unit(i_y[slot]))
                     )
                     rows[slot] += row(layer.degradation, m, slot, g_V, eta_fuel=eta_f[e])
                     i += 1

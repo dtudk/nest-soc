@@ -335,6 +335,21 @@ def test_degradation_rate_jacobian_matches_finite_differences(support, energy_ba
         assert error < 1e-5, f"{name}: {error:.2e}"
 
 
+@pytest.mark.parametrize("energy_balance", [False, True])
+def test_degradation_rate_jacobian_at_beginning_of_life(energy_balance):
+    # A zero oxide thickness has an infinite d(sqrt m)/dm: only its own columns may show it
+    model = aged_cell("coarse")
+    model.energy_balance = energy_balance
+    y = model.initial_degradation()
+    point = boundary_for(model, T=PARAMETER_T)
+    partials = model.degradation_rate_jacobian(_state(model, point, y), point, y, t=1.0)
+    oxide = np.arange(2 * model.elements, 3 * model.elements)
+    for name, value in partials.items():
+        if name == "y":
+            value = np.delete(value, oxide, axis=1)
+        assert np.all(np.isfinite(value)), name
+
+
 def test_unsupported_cell_falls_back_with_warning():
     from nest.cell import Cell as BaseCell
 
