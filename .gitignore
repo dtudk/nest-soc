@@ -14,4 +14,26 @@ dist/
 .vscode/
 .DS_Store
 misc/
-nest/examples/projects/
+
+## Tutorials
+examples/tutorials/tutorial_results
+examples/tutorials/tutorial_results/*
+
+## Javid's examples
+examples/javid_examples/
+
+# Oliver's way to run notebooks
+examples/tutorials/*.py
+
+# an option to have local notes and test that doesn't get pushed (Or secrets)
+local
+local/*
+
+examples/projects/
+
+# Jupyter autosaves
+.ipynb_checkpoints/
+
+# Docs build output and pages generated from examples/ (docs/source/conf.py)
+docs/build/
+docs/source/examples/

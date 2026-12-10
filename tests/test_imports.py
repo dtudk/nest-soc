@@ -11,3 +11,16 @@ def test_import_submodules():
     assert degradation is not None
     assert layers is not None
     assert properties is not None
+
+
+def test_import_solvers():
+    from nest import boundary, circuit  # noqa: F401
+    from nest.solvers import (  # noqa: F401
+        frequency,
+        jacobian,
+        steadystate,
+        time_integrator,
+    )
+
+    assert time_integrator.TransientSolver is not None
+    assert frequency.ImpendanceSolver is not None
