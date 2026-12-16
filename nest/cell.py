@@ -1145,8 +1145,8 @@ class Cell:
                 n_air=Ps_air_site[:, e],
                 T=float(T_element[e]),
                 P=P,
-                fuel_pressure=boundary.fuel_pressure,
-                air_pressure=boundary.air_pressure,
+                fuel_pressure=Ps_fuel_site[:, e].sum(),
+                air_pressure=Ps_air_site[:, e].sum()
             )
             i = 0
             for electrode, eta in ((fuel, eta_fuel[e]), (air, eta_air[e])):
