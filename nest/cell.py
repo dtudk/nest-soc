@@ -9,7 +9,6 @@ from abc import ABC, abstractmethod
 from nest.constants import R
 from nest.layers import Layer, interface_flux
 from nest.boundary import BoundaryData
-from nest.properties import Mixture
 
 # Temperature range [K] of Cell.temperature_profile, inside the NASA polynomial data
 _TEMPERATURE_LIMITS = (300.0, 3000.0)
@@ -78,7 +77,7 @@ class Reaction(ABC):
         return self.k * np.exp(-self.E / (R * T))
 
     @abstractmethod
-    def rate(self, T: float, Ps: np.ndarray, gases: Mixture | None = None):
+    def rate(self, T: float, Ps: np.ndarray):
         """
         Kinetic reaction rate [mol/m2].
 
@@ -88,8 +87,6 @@ class Reaction(ABC):
             temperature [K]
         Ps: np.ndarray
             partial pressures for each specie [Pa]
-        gases: Mixture
-            information on gas mixture components
 
         Returns
         -------
@@ -118,6 +115,10 @@ class Reaction(ABC):
         """
         return self.nu * self.rate(T, Ps)
 
+    def source(self, T, Ps):
+        nu = self.nu.reshape(-1, *[1] * (Ps.ndim - 1))
+        return nu * self.rate(T, Ps)
+
 
 class NoReaction(Reaction):
     """
@@ -130,8 +131,8 @@ class NoReaction(Reaction):
         self.nu = np.array([0])
         self.index = np.array([0])
 
-    def rate(self, T, Ps, gases=None):
-        return 0
+    def rate(self, T, Ps):
+        return np.zeros(Ps.shape[1:])
 
 
 class WaterGasShift(Reaction):
@@ -150,13 +151,13 @@ class WaterGasShift(Reaction):
 
     """
 
-    def rate(self, T, Ps, gases=None):
-        H2_i, H2O_i, CO2_i, CO_i = self.index
-        P = sum(Ps)
+    def rate(self, T: float, Ps: np.ndarray):
+        H2, H2O, CO2, CO = self.index
+        P = Ps.sum(axis=0)
         x = Ps / P
         Z = 1000 / T - 1
         K_eq = np.exp(-0.2935 * Z**3 + 0.6351 * Z**2 + 4.1788 * Z + 0.3169)
-        return self.rate_T(T) * (x[CO_i] * x[H2O_i] - x[H2_i] * x[CO2_i] / K_eq) * P**2
+        return self.rate_T(T) * (x[CO] * x[H2O] - x[H2] * x[CO2] / K_eq) * P**2
 
 
 @dataclass
@@ -691,6 +692,10 @@ class Cell:
             terms = self.frozen_terms(T, degradation)
         return driving / terms.resistance
 
+    def reaction_source(self, c, T):
+        Ps = c * R * T
+        return sum(r.source(T, Ps) for r in self.reactions)
+
     def _voltage_state_derivative(
         self,
         state: CellState,
@@ -763,6 +768,8 @@ class Cell:
         dpsi_a_dt, air_source = air.charge_balance(
             psi_a, c_pa, T, -1, start_current=current, pol_factor=terms.pol_factor_air
         )
+        # Gas-phase reactions in the fuel-electrode pores.
+        fuel_source = fuel_source + self.reaction_source(c_pf, T)
 
         # Fuel-side gas transport, through the support when there is one.
         if support is not None and self.grid.n_zs:
@@ -773,6 +780,7 @@ class Cell:
                 c_ps,
                 T,
                 fuel.kinetic.gas,
+                self.reaction_source(c_ps, T),
                 channel_concentrations=c_cf_electrode,
                 end_flux=support_to_fuel_flux,
             )
