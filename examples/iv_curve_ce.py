@@ -1,9 +1,8 @@
 """
 Package usage example for generating a iV curve operating with syngas mixture.
 
-The resolved cell model has no gas-phase reactions yet: the water-gas shift of the
-former lumped example is left out, so CO2 and CO are only transported (Stefan-Maxwell
-diffusion) and the current is carried by H2/H2O alone.
+The water-gas shift runs as a volumetric source in the fuel-electrode pores; the
+current is carried by H2/H2O, and CO2 is converted to CO through the shift.
 """
 
 from time import process_time
@@ -90,6 +89,15 @@ def iv_curve_ce():
         transport=layers.BinaryFick(dp=6e-7, epsilon=0.3, tau=2.8),
     )
 
+    # Water-gas shift, CO + H2O <-> CO2 + H2, as a volumetric rate [mol/(m^3 s)]
+    # in the fuel-electrode pores (no thickness factor, unlike the lumped model).
+    WGS = cell.WaterGasShift(
+        k=0.0171,
+        E=103191,
+        nu=np.array([1.0, -1.0, 1.0, -1.0]),
+        index=np.array([0, 1, 2, 3]),
+    )
+
     # Define cell, with its gas channels (length, width, height [m])
     channel = cell.ChannelGeometry(length=0.04, width=0.04, height=1e-3)
     DTU_cell = cell.Cell(
@@ -100,6 +108,7 @@ def iv_curve_ce():
         fuel_channel=channel,
         air_channel=channel,
         fuel_support=Ni_YSZ_support,
+        reactions=(WGS,),
     )
 
     # Define boundary conditions
