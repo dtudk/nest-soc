@@ -163,11 +163,11 @@ def test_frequency_solver_uses_frozen_degradation(make_boundary):
 
     fresh = solver.solve(cell, boundary, 1.0)
     degraded = solver.solve(cell, boundary, 1.0, degradation=degradation)
-    degraded_steady = SteadyStateSolver().solve(
-        cell, boundary, degradation=degradation
-    )
+    degraded_steady = SteadyStateSolver().solve(cell, boundary, degradation=degradation)
 
-    np.testing.assert_allclose(degraded.current_density, degraded_steady.current_density)
+    np.testing.assert_allclose(
+        degraded.current_density, degraded_steady.current_density
+    )
     assert np.all(degraded.current_density < fresh.current_density)
     assert degraded.impedance[0].real > fresh.impedance[0].real
 
