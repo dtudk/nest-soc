@@ -9,7 +9,6 @@ from abc import ABC, abstractmethod
 from nest.constants import R
 from nest.layers import Layer, interface_flux
 from nest.boundary import BoundaryData
-from nest.properties import Mixture
 
 # Temperature range [K] of Cell.temperature_profile, inside the NASA polynomial data
 _TEMPERATURE_LIMITS = (300.0, 3000.0)
